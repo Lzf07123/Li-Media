@@ -1,16 +1,51 @@
 package services
 
 import (
-	"time"
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
 	"limedia/backend/internal/config"
 	"limedia/backend/internal/models"
 )
+
+func TestFailInterruptedAdminJobs(t *testing.T) {
+	pool := servicesTestPool(t)
+	ctx := context.Background()
+	batchID, probeID, completedID := uuid.New(), uuid.New(), uuid.New()
+	_, err := pool.Exec(ctx, `INSERT INTO admin_background_jobs
+		(id, action, status, total, processed, changed, completed_at)
+		VALUES ($1, 'batch_status_hidden', 'running', 4, 2, 1, NULL),
+		       ($2, 'browser_compatibility_probe', 'queued', 3, 0, 0, NULL),
+		       ($3, 'batch_status_published', 'completed', 1, 1, 1, now())`,
+		batchID, probeID, completedID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count, err := FailInterruptedAdminJobs(ctx, pool); count != 2 || err != nil {
+		t.Fatalf("恢复任务结果 = (%d, %v)，预期两条", count, err)
+	}
+	batch, err := getAdminBackgroundJob(ctx, pool, batchID)
+	if err != nil || batch == nil || batch.Status != "failed" || batch.CompletedAt == nil ||
+		batch.ErrorMessage == nil || *batch.ErrorMessage != "interrupted_by_restart" ||
+		batch.Total != 4 || batch.Processed != 2 || batch.Changed != 1 {
+		t.Fatalf("批量任务的状态或已保存进度有误: %+v, %v", batch, err)
+	}
+	probe, err := getAdminBackgroundJob(ctx, pool, probeID)
+	if err != nil || probe == nil || probe.Status != "failed" || probe.CompletedAt == nil {
+		t.Fatalf("排队中的探测任务未收尾: %+v, %v", probe, err)
+	}
+	completed, err := getAdminBackgroundJob(ctx, pool, completedID)
+	if err != nil || completed == nil || completed.Status != "completed" || completed.ErrorMessage != nil {
+		t.Fatalf("已完成的任务被修改: %+v, %v", completed, err)
+	}
+	if count, err := FailInterruptedAdminJobs(ctx, pool); count != 0 || err != nil {
+		t.Fatalf("再次恢复任务的结果 = (%d, %v)，预期零条", count, err)
+	}
+}
 
 func TestRunBatchStatusJobCompletes(t *testing.T) {
 	pool := servicesTestPool(t)

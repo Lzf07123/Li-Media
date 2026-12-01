@@ -18,11 +18,11 @@ import (
 
 	"limedia/backend/internal/api"
 	"limedia/backend/internal/config"
+	"limedia/backend/internal/db"
 	"limedia/backend/internal/httpx"
 	"limedia/backend/internal/repo"
 	"limedia/backend/internal/services"
 	"limedia/backend/internal/web"
-	"limedia/backend/internal/db"
 )
 
 func main() {
@@ -55,6 +55,13 @@ func main() {
 	if err := db.MigrateUp(settings.DatabaseURL); err != nil {
 		logger.Error("数据库迁移失败", "error", err)
 		os.Exit(1)
+	}
+
+	if count, err := services.FailInterruptedAdminJobs(ctx, pool); err != nil {
+		logger.Error("恢复后台任务状态失败", "error", err)
+		os.Exit(1)
+	} else if count > 0 {
+		logger.Info("已标记中断的后台任务", "count", count)
 	}
 
 	redisOpts, err := redis.ParseURL(settings.RedisURL)
@@ -104,7 +111,7 @@ func main() {
 		Cache:    api.NewTTLResponseCache(15 * time.Second),
 	}).Handler()
 	httpServer := &http.Server{
-		Addr:              ":8000",
+		Addr: ":8000",
 		// 安全头最外层:API 4xx/5xx、CORS 预检与静态资源共用同一套策略。
 		Handler:           httpx.SecurityHeaders(api.NewCORS(settings.CorsOrigins).Middleware(handler)),
 		ReadHeaderTimeout: 10 * time.Second,

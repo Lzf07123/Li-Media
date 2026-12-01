@@ -29,6 +29,17 @@ const AdminBatchStatusSize = 100
 // rowScanner 显式列扫描接口(pgx.Row/pgx.Rows 共同子集)。
 type rowScanner interface{ Scan(dest ...any) error }
 
+// FailInterruptedAdminJobs 标记单容器应用上次运行遗留的未结束任务，保留已落库的进度。
+func FailInterruptedAdminJobs(ctx context.Context, pool *pgxpool.Pool) (int64, error) {
+	result, err := pool.Exec(ctx, `UPDATE admin_background_jobs
+		SET status = 'failed', error_message = 'interrupted_by_restart', completed_at = now()
+		WHERE status IN ('queued', 'running')`)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 // ---- 取消登记表(对齐模块级 _cancel_requested) ----
 
 var (
@@ -386,7 +397,8 @@ func decodeResourceIDs(raw json.RawMessage) ([]uuid.UUID, error) {
 
 // fetchMemoriesForBatch 批量取 memory 主行与其 baidupan 文件存在性。
 // (Python 端经 ORM relationship 加载 memory.files 后 any() 判断;
-//  Go 用一次 join 聚合等价判定,文件名等细节不进内存。)
+//
+//	Go 用一次 join 聚合等价判定,文件名等细节不进内存。)
 func fetchMemoriesForBatch(ctx context.Context, pool *pgxpool.Pool, ids []uuid.UUID) (map[uuid.UUID]*models.Memory, map[uuid.UUID]bool, error) {
 	rows, err := pool.Query(ctx,
 		`SELECT id, title, description, kind, status, captured_at, location,
