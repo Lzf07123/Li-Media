@@ -11,6 +11,7 @@ compose 语法、空白错误和设计令牌/品牌来源始终校验。
     python3 scripts/check.py --release  # 必须通过 Go/Rust 检查和漏洞扫描
 
 环境变量 BUILD_JOBS 控制容器内编译并发（默认 4），低配机可设 2。
+默认使用 limedia-rust-dev，LIMEDIA_RUST_DEV_CONTAINER 可指定另一个 Rust 开发容器。
 """
 
 from __future__ import annotations
@@ -34,21 +35,25 @@ def run(command: list[str], *, cwd: Path | None = None) -> None:
         raise SystemExit(completed.returncode)
 
 
-def container_running(name: str) -> bool:
+def check_container(name: str, component: str, source: Path, required: bool) -> bool:
+    mount_source = (
+        '{{range .Mounts}}{{if and (eq .Type "bind") (eq .Destination "/work")}}'
+        '{{.Source}}{{end}}{{end}}'
+    )
     completed = subprocess.run(
-        ["docker", "inspect", "-f", "{{.State.Running}}", name],
+        ["docker", "container", "inspect", "-f", "{{.State.Running}}\n" + mount_source, name],
         cwd=ROOT,
         capture_output=True,
         text=True,
         check=False,
     )
-    return completed.returncode == 0 and completed.stdout.strip() == "true"
-
-
-def check_container(name: str, component: str, required: bool) -> bool:
-    if container_running(name):
+    running, _, mounted = completed.stdout.strip().partition("\n")
+    if completed.returncode != 0 or running != "true":
+        message = f"{name} 未运行(见 AGENTS.md 开发环境)"
+    elif not mounted or Path(mounted).resolve() != source.resolve():
+        message = f"{name} 的 /work 未绑定当前项目的 {source.relative_to(ROOT)}/"
+    else:
         return True
-    message = f"{name} 未运行(见 AGENTS.md 开发环境)"
     if required:
         raise SystemExit(f"[check] {component} 检查无法执行: {message}")
     print(f"\n[check] 跳过 {component} 检查: {message}")
@@ -61,7 +66,7 @@ def build_jobs() -> str:
 
 
 def check_backend(*, release: bool) -> None:
-    if not check_container("limedia-go-dev", "Go", release):
+    if not check_container("limedia-go-dev", "Go", ROOT / "backend", release):
         return
     command = (
         'cd /work && go build -p "$BUILD_JOBS" ./... && go vet ./... '
@@ -84,7 +89,8 @@ def check_backend(*, release: bool) -> None:
 
 
 def check_frontend(*, release: bool) -> None:
-    if not check_container("limedia-rust-dev", "Rust", release):
+    name = os.environ.get("LIMEDIA_RUST_DEV_CONTAINER", "limedia-rust-dev")
+    if not check_container(name, "Rust", ROOT / "frontend", release):
         return
     run(
         [
@@ -92,10 +98,11 @@ def check_frontend(*, release: bool) -> None:
             "exec",
             "-e",
             f"CARGO_BUILD_JOBS={build_jobs()}",
-            "limedia-rust-dev",
+            name,
             "sh",
             "-c",
-            "cd /work && cargo check --target wasm32-unknown-unknown && trunk build",
+            "cd /work && cargo check --locked --target wasm32-unknown-unknown "
+            "&& trunk build --locked --dist /tmp/limedia-check-dist",
         ]
     )
 
