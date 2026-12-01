@@ -3,9 +3,9 @@ package repo
 import (
 	"context"
 	"fmt"
+	neturl "net/url"
 	"os"
 	"testing"
-	neturl "net/url"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -182,6 +182,9 @@ func TestListPublicRandomSeedStable(t *testing.T) {
 	if len(first.Items) != 3 {
 		t.Fatalf("随机页数量 = %d, want 3", len(first.Items))
 	}
+	if first.Total != 3 || first.PhotoCount != 2 || first.VideoCount != 1 {
+		t.Fatalf("随机列表计数 = (%d,%d,%d), want (3,2,1)", first.Total, first.PhotoCount, first.VideoCount)
+	}
 	opts.PageSize = 1
 	for i, want := range first.Items {
 		opts.Page = i + 1
@@ -192,6 +195,28 @@ func TestListPublicRandomSeedStable(t *testing.T) {
 		if len(page.Items) != 1 || page.Items[0].ID != want.ID {
 			t.Fatalf("随机分页第 %d 页与同 seed 的完整顺序不一致,预期 %s", opts.Page, want.ID)
 		}
+	}
+
+	opts.Kind, opts.Keyword = "video", "海浪"
+	opts.Page = 2
+	filtered, err := q.ListPublic(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(filtered.Items) != 0 || filtered.Total != 1 || filtered.PhotoCount != 0 || filtered.VideoCount != 1 ||
+		filtered.PublicTotal != 3 || filtered.PublicPhotoCount != 2 {
+		t.Fatalf("筛选后的空页计数有误: %+v", filtered)
+	}
+
+	q.DerivativeVersion = "not-ready"
+	opts.Page, opts.Kind, opts.Keyword = 1, "", ""
+	empty, err := q.ListPublic(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(empty.Items) != 0 || empty.Total != 0 || empty.PhotoCount != 0 || empty.VideoCount != 0 ||
+		empty.PublicTotal != 3 || empty.PublicPhotoCount != 2 {
+		t.Fatalf("没有就绪候选时的计数有误: %+v", empty)
 	}
 }
 
@@ -255,9 +280,9 @@ func TestVisibilityMemoryMirror(t *testing.T) {
 
 func TestEscapeLike(t *testing.T) {
 	cases := map[string]string{
-		`plain`:   `plain`,
-		`50%off`:  `50\%off`,
-		`a_b`:     `a\_b`,
+		`plain`:      `plain`,
+		`50%off`:     `50\%off`,
+		`a_b`:        `a\_b`,
 		`back\slash`: `back\\slash`,
 	}
 	for in, want := range cases {

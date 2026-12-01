@@ -88,30 +88,30 @@ func (q *MemoryQuery) ListPublic(ctx context.Context, opts ListOptions) (*ListRe
 	b := &sqlBuilder{version: q.DerivativeVersion}
 	where := publicWhere(b, opts)
 
-	// 计数:列表口径(含 home derivative 门槛)与 public_counts 口径(无门槛)。
-	total, photoCount, err := q.countPublicKinds(ctx, where, b.args)
-	if err != nil {
-		return nil, fmt.Errorf("统计公开列表失败: %w", err)
-	}
-
-	pb := &sqlBuilder{version: q.DerivativeVersion}
-	// public_counts 是全站口径:不带 kind/keyword 过滤(对齐 Python 版)。
-	publicWhereAll := publicWhere(pb, ListOptions{})
-	publicTotal, publicPhoto, err := q.countPublicKinds(ctx, publicWhereAll, pb.args)
-	if err != nil {
-		return nil, fmt.Errorf("统计公开计数失败: %w", err)
-	}
-
-	// 取页数据。
 	var memories []*models.Memory
+	var total, photoCount int
+	var err error
 	switch opts.Sort {
 	case "random":
-		memories, err = q.randomPage(ctx, where, argsOf(b), opts)
+		memories, total, photoCount, err = q.randomPage(ctx, where, b.args, opts)
 	default:
-		memories, err = q.orderedPage(ctx, where, argsOf(b), opts)
+		total, photoCount, err = q.countPublicKinds(ctx, where, b.args)
+		if err != nil {
+			return nil, fmt.Errorf("统计公开列表失败: %w", err)
+		}
+		memories, err = q.orderedPage(ctx, where, b.args, opts)
 	}
 	if err != nil {
 		return nil, err
+	}
+
+	// 全站计数不受首页派生门槛和筛选条件影响。
+	publicTotal, publicPhoto := total, photoCount
+	if opts.RequireHomeDerivative || opts.Kind != "" || opts.Keyword != "" {
+		publicTotal, publicPhoto, err = q.PublicCounts(ctx)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	return &ListResult{
@@ -170,15 +170,22 @@ func (q *MemoryQuery) orderedPage(ctx context.Context, where string, args []any,
 // 注:洗牌序列不与 Python Mersenne Twister 逐位一致(MT19937 无法在 Go
 // 标准库复现),契约要求的是「同 seed 稳定 + 跨实现同集合」,顺序差异
 // 在契约对比时按集合比较。
-func (q *MemoryQuery) randomPage(ctx context.Context, where string, args []any, opts ListOptions) ([]*models.Memory, error) {
+func (q *MemoryQuery) randomPage(ctx context.Context, where string, args []any, opts ListOptions) ([]*models.Memory, int, int, error) {
+	candidateArgs := append(args, models.MemoryKindPhoto)
 	rows, err := q.Pool.Query(ctx,
-		`SELECT m.id FROM memories m WHERE `+where+` ORDER BY m.id`, args...)
+		`SELECT m.id, m.kind = $`+itoa(len(candidateArgs))+` FROM memories m WHERE `+where+` ORDER BY m.id`,
+		candidateArgs...)
 	if err != nil {
-		return nil, fmt.Errorf("查询随机候选失败: %w", err)
+		return nil, 0, 0, fmt.Errorf("查询随机候选失败: %w", err)
 	}
-	ids, err := collectIDs(rows)
+	ids, photoCount, err := collectRandomCandidates(rows)
 	if err != nil {
-		return nil, err
+		return nil, 0, 0, err
+	}
+	total := len(ids)
+	// 先判断页是否在范围内，避免超大的页码在计算 offset 时溢出。
+	if total == 0 || opts.PageSize == 0 || opts.Page-1 > (total-1)/opts.PageSize {
+		return []*models.Memory{}, total, photoCount, nil
 	}
 
 	seed := opts.Seed
@@ -188,23 +195,14 @@ func (q *MemoryQuery) randomPage(ctx context.Context, where string, args []any, 
 	shuffleIDs(ids, seed)
 
 	start := (opts.Page - 1) * opts.PageSize
-	if start > len(ids) {
-		start = len(ids)
-	}
-	end := start + opts.PageSize
-	if end > len(ids) {
-		end = len(ids)
-	}
+	end := start + min(opts.PageSize, total-start)
 	pageIDs := ids[start:end]
-	if len(pageIDs) == 0 {
-		return []*models.Memory{}, nil
-	}
 
 	pageArgs := append(append([]any{}, args...), pageIDs)
 	pageSet := "$" + itoa(len(pageArgs))
 	memories, err := q.PoolQueryPage(ctx, where, pageArgs, pageSet)
 	if err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
 
 	// 按洗牌顺序输出。
@@ -218,7 +216,8 @@ func (q *MemoryQuery) randomPage(ctx context.Context, where string, args []any, 
 			ordered = append(ordered, m)
 		}
 	}
-	return q.attachFiles(ctx, ordered)
+	ordered, err = q.attachFiles(ctx, ordered)
+	return ordered, total, photoCount, err
 }
 
 // PoolQueryPage 取页内 id 集合的完整行。
@@ -408,21 +407,23 @@ func scanMemoryFile(row rowScanner) (models.MemoryFile, error) {
 	return f, nil
 }
 
-func collectIDs(rows pgx.Rows) ([]uuid.UUID, error) {
+func collectRandomCandidates(rows pgx.Rows) ([]uuid.UUID, int, error) {
 	defer rows.Close()
-	var out []uuid.UUID
+	var ids []uuid.UUID
+	var photoCount int
 	for rows.Next() {
 		var id uuid.UUID
-		if err := rows.Scan(&id); err != nil {
-			return nil, fmt.Errorf("扫描 id 失败: %w", err)
+		var isPhoto bool
+		if err := rows.Scan(&id, &isPhoto); err != nil {
+			return nil, 0, fmt.Errorf("扫描随机候选失败: %w", err)
 		}
-		out = append(out, id)
+		ids = append(ids, id)
+		if isPhoto {
+			photoCount++
+		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("遍历 ids 失败: %w", err)
+		return nil, 0, fmt.Errorf("遍历随机候选失败: %w", err)
 	}
-	if out == nil {
-		out = []uuid.UUID{}
-	}
-	return out, nil
+	return ids, photoCount, nil
 }
