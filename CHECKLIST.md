@@ -137,6 +137,7 @@
 | 命令 | 通过标准 |
 | --- | --- |
 | `python3 scripts/check.py` | compose 语法、whitespace、设计令牌、容器内 `go build/vet/test` 与 `cargo check`/`trunk build` 全部通过 |
+| `python3 scripts/check.py --release` | 两个开发容器均运行，Go/Rust 检查与容器内 `govulncheck ./...` 全部通过 |
 | `python3 scripts/check.py --e2e` | 追加 Playwright 全量 e2e 通过 |
 | `docker exec limedia-go-dev sh -c 'cd /work && go build ./... && go vet ./... && go test ./... -count=1'` | 0 failed；新增后端行为有正例、边界、失败和越权用例 |
 | `docker exec limedia-rust-dev sh -c 'cd /work && cargo check --target wasm32-unknown-unknown && trunk build'` | wasm 编译 0 error；trunk 构建成功 |
@@ -155,7 +156,7 @@
 
 ### 必过项
 
-1. 本地全量门禁通过。
+1. `python3 scripts/check.py --release --e2e` 指向运行中的栈执行并通过。
 2. Compose 构建或重建后 `backend`、`db`、`redis` 全部 healthy。
 3. 单容器入口返回首页 200，`/api/v1/healthz` 正常，静态资源缓存头正确。
 4. 公开首页冷缓存与热缓存都完成验收：首屏无空洞，失败可重试，预热状态收敛。
