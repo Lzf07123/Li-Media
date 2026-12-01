@@ -436,6 +436,51 @@ func TestCORSPreflightAllowlist(t *testing.T) {
 	}
 }
 
+func TestCachedPublicResponseUsesCurrentCORSOrigin(t *testing.T) {
+	const firstOrigin = "https://first.example"
+	const secondOrigin = "https://second.example"
+	cors := NewCORS(firstOrigin + "," + secondOrigin)
+	cache := NewTTLResponseCache(time.Minute)
+	handler := cors.Middleware(cache.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Cache-Control", "public, max-age=15")
+		WriteJSON(w, http.StatusOK, []string{})
+	})))
+
+	for _, tc := range []struct {
+		origin, allowed, cache string
+	}{
+		{firstOrigin, firstOrigin, "MISS"},
+		{firstOrigin, firstOrigin, "HIT"},
+		{secondOrigin, secondOrigin, "HIT"},
+		{"https://denied.example", "", "HIT"},
+		{"", "", "HIT"},
+	} {
+		request := httptest.NewRequest(http.MethodGet, "/api/v1/memories", nil)
+		if tc.origin != "" {
+			request.Header.Set("Origin", tc.origin)
+		}
+		result := httptest.NewRecorder()
+		handler.ServeHTTP(result, request)
+		header := result.Result().Header
+		origins := header.Values("Access-Control-Allow-Origin")
+		if tc.allowed == "" {
+			if len(origins) != 0 || header.Get("Access-Control-Allow-Credentials") != "" {
+				t.Fatalf("Origin %q: unexpected CORS headers: %v", tc.origin, header)
+			}
+		} else if len(origins) != 1 || origins[0] != tc.allowed ||
+			header.Get("Access-Control-Allow-Credentials") != "true" {
+			t.Fatalf("Origin %q: want one allowed origin with credentials, got %v", tc.origin, header)
+		}
+		if vary := header.Values("Vary"); len(vary) != 1 || vary[0] != "Origin" {
+			t.Fatalf("Vary = %v, want [Origin]", vary)
+		}
+		if header.Get("X-Cache") != tc.cache || header.Get("Content-Type") != "application/json" ||
+			header.Get("Cache-Control") != "public, max-age=15" {
+			t.Fatalf("Origin %q: unexpected cached response headers: %v", tc.origin, header)
+		}
+	}
+}
+
 func TestUnsupportedMethodReturns405WithAllow(t *testing.T) {
 	// 只做路由匹配,不进入业务处理器,因此无需数据库。
 	handler := (&Router{

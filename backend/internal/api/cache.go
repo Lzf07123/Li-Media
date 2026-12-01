@@ -85,12 +85,17 @@ func (c *TTLResponseCache) Middleware(next http.Handler) http.Handler {
 		next.ServeHTTP(recorder, r)
 
 		if recorder.status == http.StatusOK && !recorder.tooLarge && !responseNoStore(recorder.Header()) {
-			header := recorder.Header().Clone()
-			header.Del("X-Cache")
+			// 只保存此处公开 JSON 响应的实体头。外层中间件逐请求设置 CORS 和安全头。
+			header := make(http.Header)
+			for _, name := range []string{"Content-Type", "Cache-Control"} {
+				for _, value := range recorder.Header().Values(name) {
+					header.Add(name, value)
+				}
+			}
 			c.store(key, cacheEntry{
-				status:  recorder.status,
-				body:    recorder.body,
-				header:  header,
+				status: recorder.status,
+				body:   recorder.body,
+				header: header,
 			})
 		}
 	})

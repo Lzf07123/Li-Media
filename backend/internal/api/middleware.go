@@ -24,6 +24,9 @@ func NewCORS(origins string) *CORS {
 func (c *CORS) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
+		if len(c.AllowedOrigins) > 0 {
+			w.Header().Add("Vary", "Origin")
+		}
 		if origin != "" && c.AllowedOrigins[origin] {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Access-Control-Allow-Credentials", "true")
@@ -34,7 +37,6 @@ func (c *CORS) Middleware(next http.Handler) http.Handler {
 				w.WriteHeader(http.StatusOK)
 				return
 			}
-			w.Header().Add("Vary", "Origin")
 		}
 		next.ServeHTTP(w, r)
 	})
