@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -20,6 +21,63 @@ import (
 	"limedia/backend/internal/repo"
 	"limedia/backend/internal/services"
 )
+
+func TestTTLResponseCache(t *testing.T) {
+	t.Run("no-store responses are generated per request", func(t *testing.T) {
+		cache := NewTTLResponseCache(time.Minute)
+		calls := 0
+		handler := cache.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			calls++
+			w.Header().Set("Cache-Control", "max-age=0, No-Store")
+			fmt.Fprint(w, calls)
+		}))
+		for _, want := range []string{"1", "2"} {
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/v1/memories/recommend", nil))
+			if got := response.Body.String(); got != want {
+				t.Fatalf("recommend body = %q, want %q", got, want)
+			}
+		}
+		if len(cache.entries) != 0 {
+			t.Fatalf("cached %d no-store responses", len(cache.entries))
+		}
+	})
+
+	t.Run("evicts oldest and reclaims other expired keys", func(t *testing.T) {
+		cache := NewTTLResponseCache(time.Minute)
+		handler := cache.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			fmt.Fprint(w, `[]`)
+		}))
+		get := func(page int) *httptest.ResponseRecorder {
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/memories?page=%d", page), nil))
+			return w
+		}
+		oldestKey := "/api/v1/memories?page=1"
+		get(1)
+		if got := get(1).Header().Get("X-Cache"); got != "HIT" {
+			t.Fatalf("X-Cache = %q, want HIT", got)
+		}
+		entry := cache.entries[oldestKey]
+		entry.expires = time.Now().Add(30 * time.Second)
+		cache.entries[oldestKey] = entry
+		for page := 2; page <= maxCachedResponses+1; page++ {
+			get(page)
+		}
+		if _, ok := cache.entries[oldestKey]; ok || len(cache.entries) != maxCachedResponses {
+			t.Fatalf("oldest retained = %v, cache length = %d", ok, len(cache.entries))
+		}
+		for _, key := range []string{"/api/v1/memories?page=2", "/api/v1/memories?page=3"} {
+			entry := cache.entries[key]
+			entry.expires = time.Now().Add(-time.Second)
+			cache.entries[key] = entry
+		}
+		get(maxCachedResponses + 2)
+		if len(cache.entries) != maxCachedResponses-1 {
+			t.Fatalf("cache length after removing expired keys = %d, want %d", len(cache.entries), maxCachedResponses-1)
+		}
+	})
+}
 
 // apiTestPool 对容器 Postgres 建独立测试库:迁移后使用,测试完即弃。
 // 与 services/repo 包的测试助手同模式(包内独立维护,避免导出测试代码)。

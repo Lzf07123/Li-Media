@@ -1,16 +1,19 @@
 // cache.go 进程内 TTL 缓存:仅缓存匿名 GET 的公开读端点。
 //
 // 带 Cookie/Authorization 与 random 排序一律绕过;TTL 15s 与公开列表
-// 的 Cache-Control 对齐。缓存体量很小(页面级 JSON),用 map + 互斥锁
-// 即可,不需要 LRU 淘汰——条目数受页面参数组合约束。
+// 的 Cache-Control 对齐。写入时清理过期条目,满额时淘汰最早到期的条目。
 package api
 
 import (
 	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
+)
+
+const (
+	maxCachedResponses    = 64
+	maxCachedResponseSize = 256 * 1024
 )
 
 // cacheablePath 判定是否进入缓存白名单。
@@ -59,7 +62,7 @@ func (c *TTLResponseCache) Middleware(next http.Handler) http.Handler {
 
 		c.mu.Lock()
 		entry, ok := c.entries[key]
-		if ok && time.Now().After(entry.expires) {
+		if ok && !time.Now().Before(entry.expires) {
 			delete(c.entries, key)
 			ok = false
 		}
@@ -81,20 +84,51 @@ func (c *TTLResponseCache) Middleware(next http.Handler) http.Handler {
 		recorder := &cacheRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(recorder, r)
 
-		// 只缓存成功的匿名响应;Vary/Cache-Control 已由业务层设置。
-		if recorder.status == http.StatusOK && len(recorder.body) <= 256*1024 {
+		if recorder.status == http.StatusOK && !recorder.tooLarge && !responseNoStore(recorder.Header()) {
 			header := recorder.Header().Clone()
 			header.Del("X-Cache")
-			c.mu.Lock()
-			c.entries[key] = cacheEntry{
+			c.store(key, cacheEntry{
 				status:  recorder.status,
 				body:    recorder.body,
 				header:  header,
-				expires: time.Now().Add(c.TTL),
-			}
-			c.mu.Unlock()
+			})
 		}
 	})
+}
+
+func (c *TTLResponseCache) store(key string, entry cacheEntry) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	now := time.Now()
+	delete(c.entries, key)
+	var oldestKey string
+	var oldestExpiry time.Time
+	for existingKey, existing := range c.entries {
+		if !now.Before(existing.expires) {
+			delete(c.entries, existingKey)
+			continue
+		}
+		if oldestExpiry.IsZero() || existing.expires.Before(oldestExpiry) {
+			oldestKey, oldestExpiry = existingKey, existing.expires
+		}
+	}
+	if len(c.entries) >= maxCachedResponses {
+		delete(c.entries, oldestKey)
+	}
+	entry.expires = now.Add(c.TTL)
+	c.entries[key] = entry
+}
+
+func responseNoStore(header http.Header) bool {
+	for _, value := range header.Values("Cache-Control") {
+		for directive := range strings.SplitSeq(value, ",") {
+			if strings.EqualFold(strings.TrimSpace(directive), "no-store") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // cacheable 定义匿名公开读的绕过条件。
@@ -119,8 +153,9 @@ func (c *TTLResponseCache) cacheable(r *http.Request) bool {
 // 因为白名单端点都是小 JSON。
 type cacheRecorder struct {
 	http.ResponseWriter
-	status int
-	body   []byte
+	status   int
+	body     []byte
+	tooLarge bool
 }
 
 func (r *cacheRecorder) WriteHeader(status int) {
@@ -129,8 +164,13 @@ func (r *cacheRecorder) WriteHeader(status int) {
 }
 
 func (r *cacheRecorder) Write(p []byte) (int, error) {
-	r.body = append(r.body, p...)
+	if !r.tooLarge {
+		if len(p) > maxCachedResponseSize-len(r.body) {
+			r.body = nil
+			r.tooLarge = true
+		} else {
+			r.body = append(r.body, p...)
+		}
+	}
 	return r.ResponseWriter.Write(p)
 }
-
-var _ = strconv.Itoa
