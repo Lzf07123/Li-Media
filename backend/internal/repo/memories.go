@@ -89,29 +89,17 @@ func (q *MemoryQuery) ListPublic(ctx context.Context, opts ListOptions) (*ListRe
 	where := publicWhere(b, opts)
 
 	// 计数:列表口径(含 home derivative 门槛)与 public_counts 口径(无门槛)。
-	total := 0
-	if err := q.Pool.QueryRow(ctx,
-		`SELECT count(*) FROM memories m WHERE `+where, b.args...,
-	).Scan(&total); err != nil {
-		return nil, fmt.Errorf("统计公开列表失败: %w", err)
-	}
-	photoCount, err := q.countByKind(ctx, where, argsOf(b), models.MemoryKindPhoto)
+	total, photoCount, err := q.countPublicKinds(ctx, where, b.args)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("统计公开列表失败: %w", err)
 	}
 
 	pb := &sqlBuilder{version: q.DerivativeVersion}
 	// public_counts 是全站口径:不带 kind/keyword 过滤(对齐 Python 版)。
 	publicWhereAll := publicWhere(pb, ListOptions{})
-	publicTotal := 0
-	if err := q.Pool.QueryRow(ctx,
-		`SELECT count(*) FROM memories m WHERE `+publicWhereAll, pb.args...,
-	).Scan(&publicTotal); err != nil {
-		return nil, fmt.Errorf("统计公开计数失败: %w", err)
-	}
-	publicPhoto, err := q.countByKind(ctx, publicWhereAll, argsOf(pb), models.MemoryKindPhoto)
+	publicTotal, publicPhoto, err := q.countPublicKinds(ctx, publicWhereAll, pb.args)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("统计公开计数失败: %w", err)
 	}
 
 	// 取页数据。
@@ -138,17 +126,13 @@ func (q *MemoryQuery) ListPublic(ctx context.Context, opts ListOptions) (*ListRe
 
 func argsOf(b *sqlBuilder) []any { return b.args }
 
-func (q *MemoryQuery) countByKind(ctx context.Context, where string, args []any, kind models.MemoryKind) (int, error) {
-	// kind 条件追加为末位参数。
-	kindArg := append(args, kind)
-	count := 0
-	if err := q.Pool.QueryRow(ctx,
-		`SELECT count(*) FROM memories m WHERE `+where+` AND m.kind = $`+itoa(len(kindArg)),
-		kindArg...,
-	).Scan(&count); err != nil {
-		return 0, fmt.Errorf("统计分类计数失败: %w", err)
-	}
-	return count, nil
+func (q *MemoryQuery) countPublicKinds(ctx context.Context, where string, args []any) (total, photo int, err error) {
+	args = append(args, models.MemoryKindPhoto)
+	err = q.Pool.QueryRow(ctx,
+		`SELECT count(*), count(*) FILTER (WHERE m.kind = $`+itoa(len(args))+`) FROM memories m WHERE `+where,
+		args...,
+	).Scan(&total, &photo)
+	return total, photo, err
 }
 
 // orderedPage 普通排序:offset/limit 分页。
@@ -188,7 +172,7 @@ func (q *MemoryQuery) orderedPage(ctx context.Context, where string, args []any,
 // 在契约对比时按集合比较。
 func (q *MemoryQuery) randomPage(ctx context.Context, where string, args []any, opts ListOptions) ([]*models.Memory, error) {
 	rows, err := q.Pool.Query(ctx,
-		`SELECT m.id FROM memories m WHERE `+where, args...)
+		`SELECT m.id FROM memories m WHERE `+where+` ORDER BY m.id`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("查询随机候选失败: %w", err)
 	}
@@ -292,14 +276,9 @@ func (q *MemoryQuery) PublicCounts(ctx context.Context) (total, photo int, err e
 	b := &sqlBuilder{version: q.DerivativeVersion}
 	where := publicWhere(b, ListOptions{})
 
-	if err = q.Pool.QueryRow(ctx,
-		`SELECT count(*) FROM memories m WHERE `+where, b.args...,
-	).Scan(&total); err != nil {
-		return 0, 0, fmt.Errorf("统计公开计数失败: %w", err)
-	}
-	photo, err = q.countByKind(ctx, where, argsOf(b), models.MemoryKindPhoto)
+	total, photo, err = q.countPublicKinds(ctx, where, b.args)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, fmt.Errorf("统计公开计数失败: %w", err)
 	}
 	return total, photo, nil
 }

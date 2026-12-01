@@ -143,6 +143,18 @@ func TestListPublicVisibilityMatrix(t *testing.T) {
 	if result.PublicTotal != 3 || result.PublicPhotoCount != 2 {
 		t.Fatalf("公开计数 = (%d,%d), want (3,2)", result.PublicTotal, result.PublicPhotoCount)
 	}
+	filtered, err := q.ListPublic(context.Background(), ListOptions{
+		Kind: "video", Keyword: "海浪", Page: 1, PageSize: 24, RequireHomeDerivative: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filtered.Total != 1 || filtered.PhotoCount != 0 || filtered.VideoCount != 1 {
+		t.Fatalf("筛选计数 = (%d,%d,%d), want (1,0,1)", filtered.Total, filtered.PhotoCount, filtered.VideoCount)
+	}
+	if filtered.PublicTotal != result.PublicTotal || filtered.PublicPhotoCount != result.PublicPhotoCount {
+		t.Fatal("列表筛选改变了全站公开计数")
+	}
 }
 
 func TestListPublicRandomSeedStable(t *testing.T) {
@@ -169,6 +181,17 @@ func TestListPublicRandomSeedStable(t *testing.T) {
 	// 集合与列表口径一致。
 	if len(first.Items) != 3 {
 		t.Fatalf("随机页数量 = %d, want 3", len(first.Items))
+	}
+	opts.PageSize = 1
+	for i, want := range first.Items {
+		opts.Page = i + 1
+		page, err := q.ListPublic(ctx, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(page.Items) != 1 || page.Items[0].ID != want.ID {
+			t.Fatalf("随机分页第 %d 页与同 seed 的完整顺序不一致,预期 %s", opts.Page, want.ID)
+		}
 	}
 }
 
