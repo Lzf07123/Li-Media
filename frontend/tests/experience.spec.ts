@@ -361,9 +361,14 @@ test("home shows an independent preheat unavailable state", async ({ page }) => 
   await expect(page.locator(".masonry .post-card")).toHaveCount(1);
 });
 
-test("preheat polling stops at terminal states and refreshes on visibility while active", async ({ page }) => {
+test("preheat polling sleeps while idle and resumes when visibility reveals an active job", async ({ page }) => {
   let statusRequests = 0;
-  let status: "ready" | "not_preheated" = "ready";
+  let status: "ready" | "not_preheated" | "running" = "ready";
+  await page.addInitScript(() => {
+    const nativeSetTimeout = window.setTimeout.bind(window);
+    window.setTimeout = (handler, delay, ...args) =>
+      nativeSetTimeout(handler, delay === 20_000 ? 800 : delay, ...args);
+  });
   await mockMemoryRoutes(page);
   await page.route("**/api/v1/memories/preheat-status", async (route) => {
     statusRequests += 1;
@@ -396,11 +401,16 @@ test("preheat polling stops at terminal states and refreshes on visibility while
   status = "not_preheated";
   await page.reload();
   await expect.poll(() => statusRequests).toBe(2);
+  await expect(page.getByTestId("preheat-status")).toBeVisible();
+  await page.waitForTimeout(1100);
+  expect(statusRequests).toBe(2);
+
+  status = "running";
   await fireVisibility();
-  // 非终态仍需跟随后台预热进度，切回标签页立即刷新一次。
-  await expect.poll(() => statusRequests).toBe(3);
-  await page.waitForTimeout(100);
-  expect(statusRequests).toBe(3);
+  await expect(page.getByRole("progressbar")).toBeVisible();
+  status = "ready";
+  await expect.poll(() => statusRequests).toBe(4);
+  await expect(page.getByTestId("preheat-status")).toHaveCount(0);
 });
 
 test("preheat status retries failures with finite backoff", async ({ page }) => {

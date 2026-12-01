@@ -36,7 +36,7 @@ const RECOMMENDATION_COUNT: u32 = 8;
 const SCROLL_STORAGE_KEY: &str = "limedia:home-scroll";
 const PREHEAT_POLL_INTERVAL_MS: u32 = 20000;
 const PREHEAT_RETRY_DELAYS_MS: [u32; 3] = [500, 1000, 2000];
-// 终态不再轮询:预热任务未启动时状态不会自行变化,下次进页重新查询。
+// 已结束的预热在切回标签页时也无需重查；未启动的状态可在切回时单次刷新。
 const PREHEAT_TERMINAL_STATUSES: [&str; 3] = ["ready", "degraded", "unavailable"];
 const AUTO_REFRESH_MAX_SCROLL_Y: f64 = 120.0;
 // hero 精选的比例门槛:cover 后可见面积占比 < 60% 的图像不进随机池。
@@ -506,20 +506,13 @@ pub fn HomePage() -> impl IntoView {
         });
     });
 
-    enum PollOutcome {
-        Continue,
-        Retry(u32),
-        Terminal,
-        StopAfterError,
-    }
-
-    // 预热轮询:终态停止;错误按 500/1000/2000 退避,3 次后停止;
-    // 切回标签页时非终态立即刷新。
+    // 只跟踪排队中或运行中的预热，失败时按既有间隔有限重试。
     let handle_preheat = move |result: Result<PublicPreheatStatusResponse, api::ApiError>,
-                              failures: &mut u32|
-          -> PollOutcome {
+                              failures: &mut usize|
+          -> Option<u32> {
         match result {
             Ok(summary) => {
+                let is_active = matches!(summary.status.as_str(), "queued" | "running");
                 let previous = preheat_status_ref.get_untracked();
                 preheat_status_ref.set(Some(summary.status.clone()));
                 preheat_summary.set(Some(summary.clone()));
@@ -542,42 +535,56 @@ pub fn HomePage() -> impl IntoView {
                         let _ = future.await;
                     });
                 }
-                if is_terminal_preheat_status(&summary.status) {
-                    PollOutcome::Terminal
-                } else {
-                    PollOutcome::Continue
-                }
+                is_active.then_some(PREHEAT_POLL_INTERVAL_MS)
             }
             Err(_) => {
                 preheat_summary.set(None);
                 preheat_state.set(PreheatState::Error);
-                if *failures < PREHEAT_RETRY_DELAYS_MS.len() as u32 {
-                    let delay = PREHEAT_RETRY_DELAYS_MS[*failures as usize];
-                    *failures += 1;
-                    PollOutcome::Retry(delay)
-                } else {
-                    PollOutcome::StopAfterError
-                }
+                let delay = PREHEAT_RETRY_DELAYS_MS.get(*failures).copied();
+                *failures += 1;
+                delay
             }
         }
     };
 
     Effect::new(move || {
-        wasm_bindgen_futures::spawn_local(async move {
-            let mut failures = 0u32;
-            loop {
-                let result = api::get_preheat_status().await;
-                match handle_preheat(result, &mut failures) {
-                    PollOutcome::Terminal | PollOutcome::StopAfterError => break,
-                    PollOutcome::Continue => sleep_ms(PREHEAT_POLL_INTERVAL_MS).await,
-                    PollOutcome::Retry(delay) => sleep_ms(delay).await,
+        let generation = Rc::new(Cell::new(0u32));
+        let in_flight = Rc::new(Cell::new(false));
+        let refresh = {
+            let generation = generation.clone();
+            move || {
+                if in_flight.replace(true) {
+                    return;
                 }
+                let current = generation.get().wrapping_add(1);
+                generation.set(current);
+                let generation = generation.clone();
+                let in_flight = in_flight.clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    let mut failures = 0;
+                    loop {
+                        let result = api::get_preheat_status().await;
+                        in_flight.set(false);
+                        if generation.get() != current {
+                            break;
+                        }
+                        let Some(delay) = handle_preheat(result, &mut failures) else {
+                            break;
+                        };
+                        sleep_ms(delay).await;
+                        if generation.get() != current {
+                            break;
+                        }
+                        in_flight.set(true);
+                    }
+                });
             }
-        });
+        };
 
         let Some(document) = web_sys::window().and_then(|window| window.document()) else {
             return;
         };
+        refresh();
         let on_visibility: Closure<dyn Fn()> = Closure::new(move || {
             let visible = web_sys::window()
                 .and_then(|window| window.document())
@@ -597,17 +604,7 @@ pub fn HomePage() -> impl IntoView {
             {
                 return;
             }
-            let handle_once = handle_preheat;
-            wasm_bindgen_futures::spawn_local(async move {
-                let result = api::get_preheat_status().await;
-                let mut failures = 0u32;
-                match handle_once(result, &mut failures) {
-                    PollOutcome::Retry(delay) => wasm_bindgen_futures::spawn_local(async move {
-                        sleep_ms(delay).await;
-                    }),
-                    _ => {}
-                }
-            });
+            refresh();
         });
         let _ = document.add_event_listener_with_callback(
             "visibilitychange",
@@ -615,7 +612,9 @@ pub fn HomePage() -> impl IntoView {
         );
         let document = send_wrapper::SendWrapper::new(document);
         let on_visibility = send_wrapper::SendWrapper::new(on_visibility);
+        let generation = send_wrapper::SendWrapper::new(generation);
         on_cleanup(move || {
+            generation.set(generation.get().wrapping_add(1));
             let _ = document.remove_event_listener_with_callback(
                 "visibilitychange",
                 on_visibility.as_ref().unchecked_ref(),
