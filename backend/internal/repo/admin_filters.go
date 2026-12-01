@@ -1,26 +1,20 @@
 // admin_filters.go 对齐原 app/services/admin_filters.py:
 // 后台列表、计数与批量操作共用的过滤谓词与计数口径。
 //
-// Python 版以 SQLAlchemy statement 组合表达;Go 无 ORM,等价实现为
-// 「过滤条件结构体 + 参数化 WHERE 片段 + 显式 SQL」。计数口径保持逐条
-// 一致:所有计数都作用在 `SELECT DISTINCT m.id` 的 memory 去重集合上
-// (md5 去重会把多条文件挂到同一 memory,必须按 memory 计数)。
-//
-// 占位符纪律:全部条件统一经同一个 SQLCond 分配 $N 编号(filter 条件与
-// count_* 追加条件共用一个 builder),避免多 builder 编号错位。
+// 一个 memory 可以关联多个文件，统计时先按 memory 聚合。
 package repo
 
 import (
-	"github.com/google/uuid"
-	"time"
 	"context"
 	"fmt"
+	"github.com/google/uuid"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"limedia/backend/internal/models"
-	)
+)
 
 // ---- 计数契约结构(json 字段名与序对齐 schemas/responses.py) ----
 
@@ -107,119 +101,40 @@ func AdminFilterWhere(b *sqlBuilder, filter AdminMemoryFilter) string {
 	return strings.Join(conds, " AND ")
 }
 
-// adminCountStatementFn 计数:extra 条件由内部构建器生成(占位编号延续 filter)。
-func adminCountStatementFn(ctx context.Context, pool *pgxpool.Pool, filter AdminMemoryFilter, extraFn func(b *sqlBuilder) (string, []any)) (int, error) {
-	b := newAdminCond()
-	where := AdminFilterWhere(b, filter)
-	args := argsOf(b)
-	if extraFn != nil {
-		condition, extraArgs := extraFn(b)
-		if condition != "" {
-			where += " AND " + condition
-			args = append(args, extraArgs...)
-		}
-	}
-	sql := "SELECT count(*) FROM (SELECT DISTINCT m.id FROM memories m" +
-		" JOIN memory_files f ON f.memory_id = m.id WHERE " + where + ") sub"
-	count := 0
-	if err := pool.QueryRow(ctx, sql, args...).Scan(&count); err != nil {
-		return 0, fmt.Errorf("后台计数查询失败: %w", err)
-	}
-	return count, nil
-}
-
-// adminCountStatement 计数:子查询去重 memory 后计数
-// (对齐 select(func.count()).select_from(statement.subquery()))。
-// extra 在基础过滤后追加,统一经 SQLCond 分配占位符
-// (对齐 count_kind 等函数的 statement.where 追加)。
-func adminCountStatement(
-	ctx context.Context,
-	pool *pgxpool.Pool,
-	filter AdminMemoryFilter,
-	extra func(b *sqlBuilder) string,
-) (int, error) {
-	b := newAdminCond()
-	where := AdminFilterWhere(b, filter)
-	if extra != nil {
-		where += " AND " + extra(b)
-	}
-	args := argsOf(b)
-	sql := "SELECT count(*) FROM (SELECT DISTINCT m.id FROM memories m" +
-		" JOIN memory_files f ON f.memory_id = m.id WHERE " + where + ") sub"
-	count := 0
-	if err := pool.QueryRow(ctx, sql, args...).Scan(&count); err != nil {
-		return 0, fmt.Errorf("后台计数查询失败: %w", err)
-	}
-	return count, nil
-}
-
-// CountAdminMemories 对齐 count_statement:按过滤口径的总数。
-func CountAdminMemories(ctx context.Context, pool *pgxpool.Pool, filter AdminMemoryFilter) (int, error) {
-	return adminCountStatement(ctx, pool, filter, nil)
-}
-
-// CountAdminKind 对齐 count_kind。
-func CountAdminKind(ctx context.Context, pool *pgxpool.Pool, filter AdminMemoryFilter, kind models.MemoryKind) (int, error) {
-	return adminCountStatement(ctx, pool, filter, func(b *sqlBuilder) string {
-		return "m.kind = " + b.placeholder(kind)
-	})
-}
-
-// CountAdminStatus 对齐 count_status。
-func CountAdminStatus(ctx context.Context, pool *pgxpool.Pool, filter AdminMemoryFilter, status models.MemoryStatus) (int, error) {
-	return adminCountStatement(ctx, pool, filter, func(b *sqlBuilder) string {
-		return "m.status = " + b.placeholder(status)
-	})
-}
-
-// CountAdminDisplayable 对齐 count_displayable:displayable 真伪二选一。
-func CountAdminDisplayable(ctx context.Context, pool *pgxpool.Pool, filter AdminMemoryFilter, displayable bool) (int, error) {
-	return adminCountStatement(ctx, pool, filter, func(b *sqlBuilder) string {
-		condition := b.displayableFilesCondition()
-		if !displayable {
-			condition = "NOT " + condition
-		}
-		return condition
-	})
-}
-
-// CountAdminBrowserState 对齐 count_browser_state:video 且指定兼容状态。
-func CountAdminBrowserState(ctx context.Context, pool *pgxpool.Pool, filter AdminMemoryFilter, state models.BrowserCompatibilityState) (int, error) {
-	return adminCountStatement(ctx, pool, filter, func(b *sqlBuilder) string {
-		return "m.kind = " + b.placeholder(models.MemoryKindVideo) +
-			" AND f.browser_compatibility = " + b.placeholder(state)
-	})
-}
-
-// CollectAdminCounts 对齐 collect_counts:一次聚合全部仪表盘计数。
+// CollectAdminCounts 一次聚合全部后台计数。兼容性按命中过滤的文件归类，
+// 同一条视频优先归为支持，其次不支持，最后是未知。
 func CollectAdminCounts(ctx context.Context, pool *pgxpool.Pool, filter AdminMemoryFilter) (*AdminMemoryCounts, error) {
-	total, err := CountAdminMemories(ctx, pool, filter)
+	b := newAdminCond()
+	where := AdminFilterWhere(b, filter)
+	displayCondition := b.displayableFilesCondition()
+	supportedState := b.placeholder(models.BrowserCompatibilityStateSupported)
+	unsupportedState := b.placeholder(models.BrowserCompatibilityStateUnsupported)
+	photoKind := b.placeholder(models.MemoryKindPhoto)
+	videoKind := b.placeholder(models.MemoryKindVideo)
+	publishedStatus := b.placeholder(models.MemoryStatusPublished)
+
+	var total, photo, published, displayable, supported, unsupported, videoTotal int
+	err := pool.QueryRow(ctx, `
+		WITH matched AS (
+			SELECT m.kind, m.status, bool_or(`+displayCondition+`) AS displayable,
+			       bool_or(f.browser_compatibility = `+supportedState+`) AS has_supported,
+			       bool_or(f.browser_compatibility = `+unsupportedState+`) AS has_unsupported
+			FROM memories m
+			JOIN memory_files f ON f.memory_id = m.id
+			WHERE `+where+`
+			GROUP BY m.id
+		)
+		SELECT count(*),
+		       count(*) FILTER (WHERE kind = `+photoKind+`),
+		       count(*) FILTER (WHERE status = `+publishedStatus+`),
+		       count(*) FILTER (WHERE displayable),
+		       count(*) FILTER (WHERE kind = `+videoKind+` AND has_supported),
+		       count(*) FILTER (WHERE kind = `+videoKind+` AND NOT has_supported AND has_unsupported),
+		       count(*) FILTER (WHERE kind = `+videoKind+`)
+		FROM matched`, b.args...,
+	).Scan(&total, &photo, &published, &displayable, &supported, &unsupported, &videoTotal)
 	if err != nil {
-		return nil, err
-	}
-	photo, err := CountAdminKind(ctx, pool, filter, models.MemoryKindPhoto)
-	if err != nil {
-		return nil, err
-	}
-	published, err := CountAdminStatus(ctx, pool, filter, models.MemoryStatusPublished)
-	if err != nil {
-		return nil, err
-	}
-	displayable, err := CountAdminDisplayable(ctx, pool, filter, true)
-	if err != nil {
-		return nil, err
-	}
-	supported, err := CountAdminBrowserState(ctx, pool, filter, models.BrowserCompatibilityStateSupported)
-	if err != nil {
-		return nil, err
-	}
-	unsupported, err := CountAdminBrowserState(ctx, pool, filter, models.BrowserCompatibilityStateUnsupported)
-	if err != nil {
-		return nil, err
-	}
-	videoTotal, err := CountAdminKind(ctx, pool, filter, models.MemoryKindVideo)
-	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("后台计数查询失败: %w", err)
 	}
 
 	return &AdminMemoryCounts{

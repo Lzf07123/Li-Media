@@ -3,9 +3,9 @@ package api
 
 import (
 	"crypto/subtle"
-	"io"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -310,17 +310,21 @@ func (h *AdminHandler) ListMemories(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	globalCounts, err := repo.CollectAdminCounts(r.Context(), h.Pool, repo.AdminMemoryFilter{})
+	all := repo.AdminMemoryFilter{Display: "all", Compatibility: "all"}
+	globalCounts, err := repo.CollectAdminCounts(r.Context(), h.Pool, all)
 	if err != nil {
 		ErrorDetail(w, http.StatusInternalServerError, "database error")
 		return
 	}
-	filteredCounts, err := repo.CollectAdminCounts(r.Context(), h.Pool, filter)
-	if err != nil {
-		ErrorDetail(w, http.StatusInternalServerError, "database error")
-		return
+	filteredCounts := globalCounts
+	if filter != all {
+		filteredCounts, err = repo.CollectAdminCounts(r.Context(), h.Pool, filter)
+		if err != nil {
+			ErrorDetail(w, http.StatusInternalServerError, "database error")
+			return
+		}
 	}
-	pageData, err := repo.ListAdminMemories(r.Context(), h.Pool, repo.AdminListOptions{
+	memories, err := repo.ListAdminMemories(r.Context(), h.Pool, repo.AdminListOptions{
 		Filter: filter, Page: page, PageSize: pageSize,
 	})
 	if err != nil {
@@ -328,13 +332,13 @@ func (h *AdminHandler) ListMemories(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	items := make([]*MemoryRead, len(pageData.Items))
-	for i, m := range pageData.Items {
+	items := make([]*MemoryRead, len(memories))
+	for i, m := range memories {
 		items[i] = toMemoryRead(m)
 	}
 	WriteJSON(w, http.StatusOK, AdminMemoryListResponse{
 		Items:                 items,
-		Total:                 pageData.Total,
+		Total:                 filteredCounts.Total,
 		DisplayCounts:         globalCounts.DisplayCounts,
 		FilteredDisplayCounts: filteredCounts.DisplayCounts,
 		GlobalCounts:          globalCounts.Counts,

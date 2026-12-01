@@ -1,9 +1,9 @@
 package repo
 
 import (
+	"context"
 	"fmt"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"context"
 	"testing"
 
 	"limedia/backend/internal/models"
@@ -35,6 +35,30 @@ func TestCollectAdminCounts(t *testing.T) {
 	if counts.BrowserCounts.Supported != 1 || counts.BrowserCounts.Unsupported != 1 || counts.BrowserCounts.Unknown != 0 {
 		t.Fatalf("browser_counts = %+v, want {1 1 0}", counts.BrowserCounts)
 	}
+
+	ctx := context.Background()
+	_, err = pool.Exec(ctx, `INSERT INTO memory_files
+		(id, memory_id, remote_path, remote_id, source_path, mime_type, browser_compatibility)
+		VALUES ('10000000-0000-4000-8000-000000000008', '00000000-0000-4000-8000-000000000003',
+		        '/videos/waves/copy.mov', '108', '', 'video/quicktime', 'unsupported')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts, err = CollectAdminCounts(ctx, pool, AdminMemoryFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := BrowserCompatibilityCounts{Supported: 1, Unsupported: 1}
+	if counts.BrowserCounts != want {
+		t.Fatalf("mixed video browser_counts = %+v, want %+v", counts.BrowserCounts, want)
+	}
+	counts, err = CollectAdminCounts(ctx, pool, AdminMemoryFilter{Compatibility: "unsupported"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if counts.Total != 2 || counts.BrowserCounts != (BrowserCompatibilityCounts{Unsupported: 2}) {
+		t.Fatalf("filtered mixed video counts = %+v, want 2 unsupported", counts)
+	}
 }
 
 func TestAdminFilterDisplayExcluded(t *testing.T) {
@@ -43,21 +67,21 @@ func TestAdminFilterDisplayExcluded(t *testing.T) {
 	ctx := context.Background()
 
 	excluded := AdminMemoryFilter{Display: "excluded"}
-	count, err := CountAdminMemories(ctx, pool, excluded)
+	counts, err := CollectAdminCounts(ctx, pool, excluded)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if count != 1 {
-		t.Fatalf("excluded 计数 = %d, want 1(#6)", count)
+	if counts.Total != 1 {
+		t.Fatalf("excluded 计数 = %d, want 1(#6)", counts.Total)
 	}
 
 	displayable := AdminMemoryFilter{Display: "displayable"}
-	count, err = CountAdminMemories(ctx, pool, displayable)
+	counts, err = CollectAdminCounts(ctx, pool, displayable)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if count != 5 {
-		t.Fatalf("displayable 计数 = %d, want 5", count)
+	if counts.Total != 5 {
+		t.Fatalf("displayable 计数 = %d, want 5", counts.Total)
 	}
 }
 
@@ -67,21 +91,21 @@ func TestAdminFilterKeyword(t *testing.T) {
 	ctx := context.Background()
 
 	// 中文关键字命中 title。
-	count, err := CountAdminMemories(ctx, pool, AdminMemoryFilter{Keyword: "海浪"})
+	counts, err := CollectAdminCounts(ctx, pool, AdminMemoryFilter{Keyword: "海浪"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if count != 1 {
-		t.Fatalf("关键字计数 = %d, want 1", count)
+	if counts.Total != 1 {
+		t.Fatalf("关键字计数 = %d, want 1", counts.Total)
 	}
 
 	// LIKE 通配符按字面量匹配。
-	count, err = CountAdminMemories(ctx, pool, AdminMemoryFilter{Keyword: "%"})
+	counts, err = CollectAdminCounts(ctx, pool, AdminMemoryFilter{Keyword: "%"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if count != 0 {
-		t.Fatalf("%% 通配符应被转义, got %d", count)
+	if counts.Total != 0 {
+		t.Fatalf("%% 通配符应被转义, got %d", counts.Total)
 	}
 }
 
@@ -92,31 +116,31 @@ func TestAdminFilterKindStatusCompatibility(t *testing.T) {
 
 	video := models.MemoryKindVideo
 	unsupported := AdminMemoryFilter{Kind: &video, Compatibility: "unsupported"}
-	count, err := CountAdminMemories(ctx, pool, unsupported)
+	counts, err := CollectAdminCounts(ctx, pool, unsupported)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if count != 1 {
-		t.Fatalf("video+unsupported 计数 = %d, want 1(#4)", count)
+	if counts.Total != 1 {
+		t.Fatalf("video+unsupported 计数 = %d, want 1(#4)", counts.Total)
 	}
 
 	unknown := AdminMemoryFilter{Kind: &video, Compatibility: "unknown"}
-	count, err = CountAdminMemories(ctx, pool, unknown)
+	counts, err = CollectAdminCounts(ctx, pool, unknown)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if count != 0 {
-		t.Fatalf("video+unknown 计数 = %d, want 0", count)
+	if counts.Total != 0 {
+		t.Fatalf("video+unknown 计数 = %d, want 0", counts.Total)
 	}
 
 	draft := models.MemoryStatusDraft
 	statusFilter := AdminMemoryFilter{Status: &draft}
-	count, err = CountAdminMemories(ctx, pool, statusFilter)
+	counts, err = CollectAdminCounts(ctx, pool, statusFilter)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if count != 1 {
-		t.Fatalf("draft 计数 = %d, want 1", count)
+	if counts.Total != 1 {
+		t.Fatalf("draft 计数 = %d, want 1", counts.Total)
 	}
 }
 

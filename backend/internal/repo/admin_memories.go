@@ -22,21 +22,10 @@ type AdminListOptions struct {
 	PageSize int
 }
 
-// AdminPage 后台列表一页。
-type AdminPage struct {
-	Items []*models.Memory
-	Total int
-}
-
 // ListAdminMemories 后台分页列表(含草稿/隐藏,首文件即 primary_file)。
-func ListAdminMemories(ctx context.Context, pool *pgxpool.Pool, opts AdminListOptions) (*AdminPage, error) {
+func ListAdminMemories(ctx context.Context, pool *pgxpool.Pool, opts AdminListOptions) ([]*models.Memory, error) {
 	condBuilder := newAdminCond()
 	cond := AdminFilterWhere(condBuilder, opts.Filter)
-
-	count, err := CountAdminMemories(ctx, pool, opts.Filter)
-	if err != nil {
-		return nil, err
-	}
 
 	// 过滤条件占位 $1..$k,分页参数延续 $k+1(LIMIT)、$k+2(OFFSET)。
 	args := argsOf(condBuilder)
@@ -60,11 +49,7 @@ func ListAdminMemories(ctx context.Context, pool *pgxpool.Pool, opts AdminListOp
 	if len(memories) == 0 {
 		memories = []*models.Memory{}
 	}
-	memories, err = attachFilesAdmin(ctx, pool, memories)
-	if err != nil {
-		return nil, err
-	}
-	return &AdminPage{Items: memories, Total: count}, nil
+	return attachFilesAdmin(ctx, pool, memories)
 }
 
 // GetAdminByID 后台单条(含任何状态,首个文件即 primary_file)。
