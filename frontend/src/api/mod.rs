@@ -3,11 +3,11 @@ pub mod admin;
 pub mod types;
 
 use serde::de::DeserializeOwned;
-use wasm_bindgen::{JsCast, JsValue};
+use wasm_bindgen::{closure::Closure, JsCast, JsValue};
 
 use types::*;
 
-const DEFAULT_REQUEST_TIMEOUT_MS: f64 = 60_000.0;
+const DEFAULT_REQUEST_TIMEOUT_MS: i32 = 60_000;
 
 pub fn api_base_url() -> String {
     // 对齐 import.meta.env.VITE_API_BASE_URL ?? "/api/v1"。
@@ -160,6 +160,10 @@ async fn raw_request(
         init.body(Some(&JsValue::from_str(&body)));
     }
     init.headers(&headers.into());
+    let controller = web_sys::AbortController::new().ok();
+    if let Some(controller) = controller.as_ref() {
+        init.set_signal(Some(&controller.signal()));
+    }
 
     let request =
         web_sys::Request::new_with_str_and_init(&url, &init).map_err(|_| ApiError {
@@ -167,10 +171,8 @@ async fn raw_request(
             message: "请求构造失败".to_string(),
         })?;
 
-    // 60s 超时(对齐 AbortSignal.timeout)。
-    if let Some(controller) = web_sys::AbortController::new().ok() {
-        init_signal_timeout(&window, &controller);
-    }
+    // 计时覆盖 fetch 和响应体读取，提前返回时也会清理定时器。
+    let _timeout = controller.and_then(|controller| RequestTimeout::start(&window, controller));
 
     let promise = window.fetch_with_request(&request);
     let response = wasm_bindgen_futures::JsFuture::from(promise)
@@ -201,19 +203,33 @@ async fn raw_request(
     Ok((status, Some(value)))
 }
 
-fn init_signal_timeout(window: &web_sys::Window, controller: &web_sys::AbortController) {
-    // 用 Closure 而非 Function::new_with_args:eval 路径被 CSP 拒绝,
-    // 且字符串回调既无类型安全也会泄露全局引用。
-    let controller = controller.clone();
-    let callback = wasm_bindgen::closure::Closure::<dyn Fn()>::new(move || {
-        controller.abort();
-    });
-    let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
-        callback.as_ref().unchecked_ref(),
-        DEFAULT_REQUEST_TIMEOUT_MS as i32,
-    );
-    // 定时器触发前闭包必须常驻;单次请求生命周期内泄漏可忽略。
-    std::mem::forget(callback);
+struct RequestTimeout<'a> {
+    window: &'a web_sys::Window,
+    id: i32,
+    _callback: Closure<dyn Fn()>,
+}
+
+impl<'a> RequestTimeout<'a> {
+    fn start(window: &'a web_sys::Window, controller: web_sys::AbortController) -> Option<Self> {
+        let callback = Closure::<dyn Fn()>::new(move || controller.abort());
+        let id = window
+            .set_timeout_with_callback_and_timeout_and_arguments_0(
+                callback.as_ref().unchecked_ref(),
+                DEFAULT_REQUEST_TIMEOUT_MS,
+            )
+            .ok()?;
+        Some(Self {
+            window,
+            id,
+            _callback: callback,
+        })
+    }
+}
+
+impl Drop for RequestTimeout<'_> {
+    fn drop(&mut self) {
+        self.window.clear_timeout_with_handle(self.id);
+    }
 }
 
 /// 请求并反序列化为 T(对齐 api.ts 的 request<T>)。

@@ -282,7 +282,6 @@ pub fn HomePage() -> impl IntoView {
     let load_more_error = RwSignal::new(Option::<String>::None);
     let request_token = RwSignal::new(0u64);
     let page_stored = RwSignal::new(1u32);
-    let is_loading_more_ref = RwSignal::new(false);
     let has_restored_scroll = RwSignal::new(false);
     let was_space_view_ref = RwSignal::new(false);
     // 初始列数同步读取(React useState(2) + useLayoutEffect 立即修正的
@@ -354,6 +353,10 @@ pub fn HomePage() -> impl IntoView {
         request_token.set(token);
         if replace {
             is_loading_initial.set(true);
+            is_loading_more.set(false);
+            if load_more_error.get_untracked().is_some() {
+                load_more_error.set(None);
+            }
             allow_enter_animation.set(true);
             memories.set(Vec::new());
             viewer_missing.set(false);
@@ -1094,19 +1097,16 @@ pub fn HomePage() -> impl IntoView {
     let load_next_page = Callback::new(move |_: ()| {
         if is_loading_initial.get_untracked()
             || is_loading_more.get_untracked()
-            || is_loading_more_ref.get_untracked()
             || error.get_untracked().is_some()
             || load_more_error.get_untracked().is_some()
             || !has_next_page.get_untracked()
         {
             return;
         }
-        is_loading_more_ref.set(true);
         let next_page = page_stored.get_untracked() + 1;
         let future = load_page(next_page, false);
         wasm_bindgen_futures::spawn_local(async move {
             let _ = future.await;
-            is_loading_more_ref.set(false);
         });
     });
 

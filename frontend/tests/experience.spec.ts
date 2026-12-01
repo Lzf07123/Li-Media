@@ -452,26 +452,32 @@ test("home card shimmer is disabled under reduced motion", async ({ page }) => {
 
 test("home skeleton matches masonry columns and media frames", async ({ page }) => {
   await mockMemoryRoutes(page);
-  await page.route("**/thumbnail*", async (route) => {
-    await new Promise((resolve) => setTimeout(resolve, 1000));
-    await route.fulfill({
-      body: Buffer.from(pngBase64, "base64"),
-      contentType: "image/webp",
-    });
+  let releaseList: () => void = () => {};
+  const listReady = new Promise<void>((resolve) => {
+    releaseList = resolve;
+  });
+  await page.route(/\/api\/v1\/memories\?/, async (route) => {
+    await listReady;
+    await route.fulfill({ json: memoryList });
   });
 
-  await page.setViewportSize({ width: 375, height: 720 });
-  await page.goto("/");
-  await expect(page.locator(".masonry > .canvas-column")).toHaveCount(2);
-  await expect(
-    page.locator(".masonry > .canvas-column").first().locator(".media-frame"),
-  ).toBeVisible();
+  const columns = page.locator(".masonry > .canvas-column");
+  try {
+    await page.setViewportSize({ width: 375, height: 720 });
+    await page.goto("/");
+    await expect(columns).toHaveCount(2);
+    const frames = columns.first().locator("[data-skeleton-ratio]");
+    await expect(frames.first()).toBeVisible();
+    for (const frame of await frames.all()) {
+      await expect(frame).toBeVisible();
+    }
 
-  await page.setViewportSize({ width: 1024, height: 720 });
-  await expect(page.locator(".masonry > .canvas-column")).toHaveCount(4);
-  await expect(
-    page.locator(".masonry > .canvas-column").first().locator(".post-card").first(),
-  ).toBeVisible();
+    await page.setViewportSize({ width: 1024, height: 720 });
+    await expect(columns).toHaveCount(4);
+  } finally {
+    releaseList();
+  }
+  await expect(columns.first().locator(".post-card").first()).toBeVisible();
 });
 
 test("large viewer navigates with arrows and keyboard", async ({ page }) => {
@@ -740,6 +746,89 @@ test("infinite canvas appends segmented thumbnail pages while scrolling", async 
   await expect(page.getByTestId("canvas-footer")).toHaveAttribute("data-state", "end");
   await expect(page.getByTestId("canvas-footer")).toContainText("已经到底了");
   await expect(page.getByTestId("canvas-footer")).toContainText("当前筛选共 36 条");
+});
+
+test("filtering during an in-flight append can load the new result's next page", async ({ page }) => {
+  const items = Array.from({ length: 36 }, (_, index) => ({
+    ...memory,
+    id: `${memoryId.slice(0, -2)}${String(index).padStart(2, "0")}`,
+    width: 1200,
+    height: 1600,
+  }));
+  let releaseOldPage: () => void = () => {};
+  const oldPageReady = new Promise<void>((resolve) => {
+    releaseOldPage = resolve;
+  });
+
+  await mockMemoryRoutes(page);
+  await page.route(/\/api\/v1\/memories\?/, async (route) => {
+    const { searchParams } = new URL(route.request().url());
+    const pageNumber = Number(searchParams.get("page"));
+    const filtered = searchParams.get("kind") === "photo";
+    if (pageNumber === 2 && !filtered) {
+      await oldPageReady;
+    }
+    const start = (pageNumber - 1) * 18;
+    const pageItems = items.slice(start, pageNumber * 18);
+    await route.fulfill({
+      json: {
+        items: filtered
+          ? pageItems.map((item, index) => ({ ...item, title: `筛选后 ${start + index}` }))
+          : pageItems,
+        total: items.length,
+        page: pageNumber,
+        page_size: 18,
+        counts: { photo: items.length, video: 0 },
+        public_counts: { photo: items.length, video: 0 },
+      },
+    });
+  });
+
+  try {
+    await page.goto("/");
+    const cards = page.locator(".masonry .post-card");
+    await expect(cards).toHaveCount(18);
+    await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+    await expect(page.getByTestId("canvas-footer")).toHaveAttribute("data-state", "loading");
+
+    await page.getByRole("button", { name: /^照片/ }).click();
+    await expect(cards.getByRole("button", { name: "筛选后 0", exact: true })).toHaveCount(1);
+    await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+    await expect(cards).toHaveCount(36);
+    await expect(page.getByTestId("canvas-footer")).toHaveAttribute("data-state", "end");
+  } finally {
+    releaseOldPage();
+  }
+});
+
+test("a pending home request leaves its loading state when the timeout expires", async ({ page }) => {
+  await page.addInitScript(() => {
+    // 只缩短 API 超时定时器，保留浏览器对其他 WASM 定时器的原生调度。
+    const nativeSetTimeout = window.setTimeout.bind(window);
+    window.setTimeout = (handler, delay, ...args) =>
+      nativeSetTimeout(handler, delay === 60_000 ? 250 : delay, ...args);
+  });
+  await mockMemoryRoutes(page);
+  let releaseResponse: () => void = () => {};
+  const responseReady = new Promise<void>((resolve) => {
+    releaseResponse = resolve;
+  });
+  await page.route(/\/api\/v1\/memories\?/, async (route) => {
+    await responseReady;
+    await route.abort();
+  });
+
+  try {
+    const abortedRequest = page.waitForEvent("requestfailed", {
+      predicate: (request) => /\/api\/v1\/memories\?/.test(request.url()),
+      timeout: 5_000,
+    });
+    await page.goto("/");
+    expect((await abortedRequest).failure()?.errorText).toBe("net::ERR_ABORTED");
+    await expect(page.getByText("暂时无法加载回忆库")).toBeVisible();
+  } finally {
+    releaseResponse();
+  }
 });
 
 test("infinite canvas advances pages when appended items overlap", async ({ page }) => {
