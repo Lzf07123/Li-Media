@@ -98,9 +98,11 @@ func main() {
 		Derivatives: memories.Derivatives,
 	}
 
-	staticHandler, staticErr := web.New()
-	if staticErr != nil {
-		logger.Warn("前端产物不可用(仅 API 模式)", "error", staticErr)
+	var staticHandler http.Handler
+	if embedded, err := web.New(); err != nil {
+		logger.Warn("前端产物不可用(仅 API 模式)", "error", err)
+	} else {
+		staticHandler = embedded
 	}
 
 	handler := (&api.Router{

@@ -6,16 +6,18 @@
 package web
 
 import (
+	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
 	"path"
+	"strconv"
 	"strings"
-	"time"
 
 	"limedia/backend/internal/httpx"
 )
@@ -38,6 +40,8 @@ type Handler struct {
 	indexHTML []byte
 	// indexETag 基于内容哈希,配合 no-cache 做协商缓存。
 	indexETag string
+	// 带内容哈希的 WASM 在启动时压缩一次。
+	gzipWASM map[string][]byte
 }
 
 func New() (*Handler, error) {
@@ -45,18 +49,56 @@ func New() (*Handler, error) {
 	if err != nil {
 		return nil, err
 	}
-	index, err := fs.ReadFile(sub, "index.html")
+	return newHandler(sub)
+}
+
+func newHandler(files fs.FS) (*Handler, error) {
+	index, err := fs.ReadFile(files, "index.html")
 	if err != nil {
 		// 占位构建(仓库 .gitkeep)时给可读提示,而不是 500。
 		index = []byte("<!doctype html><meta charset=utf-8><title>Li&Media</title>" +
 			"<p>前端产物未嵌入:请用 Docker 构建,或在 frontend 下运行 trunk build 后复制 dist。</p>")
 	}
 	sum := sha256.Sum256(index)
+	wasmPaths, err := fs.Glob(files, "*.wasm")
+	if err != nil {
+		return nil, err
+	}
+	gzipWASM := make(map[string][]byte)
+	for _, name := range wasmPaths {
+		if !hashedAsset(name) {
+			continue
+		}
+		compressed, err := gzipFile(files, name)
+		if err != nil {
+			return nil, fmt.Errorf("压缩前端资源 %s: %w", name, err)
+		}
+		gzipWASM[name] = compressed
+	}
 	return &Handler{
-		files:     sub,
+		files:     files,
 		indexHTML: index,
 		indexETag: `"` + hex.EncodeToString(sum[:8]) + `"`,
+		gzipWASM:  gzipWASM,
 	}, nil
+}
+
+func gzipFile(files fs.FS, name string) ([]byte, error) {
+	file, err := files.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+
+	var compressed bytes.Buffer
+	writer := gzip.NewWriter(&compressed)
+	if _, err := io.Copy(writer, file); err != nil {
+		return nil, err
+	}
+	if err := writer.Close(); err != nil {
+		return nil, err
+	}
+	return compressed.Bytes(), nil
 }
 
 // ServeHTTP 满足 http.Handler;路径不存在时回退 index.html(SPA 路由)。
@@ -90,11 +132,6 @@ func (h *Handler) Serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	data, err := fs.ReadFile(h.files, rel)
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
 	// 带内容哈希的构建产物可长期缓存;其余(如 favicon)一天。
 	if hashedAsset(rel) {
 		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
@@ -102,7 +139,40 @@ func (h *Handler) Serve(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "public, max-age=86400")
 	}
 	w.Header().Set("Content-Type", contentTypeFor(rel))
+	if compressed, ok := h.gzipWASM[rel]; ok {
+		h.serveWASM(w, r, rel, info.Size(), compressed)
+		return
+	}
+	data, err := fs.ReadFile(h.files, rel)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
 	writeMaybeGzip(w, r, data)
+}
+
+func (h *Handler) serveWASM(w http.ResponseWriter, r *http.Request, rel string, size int64, compressed []byte) {
+	w.Header().Add("Vary", "Accept-Encoding")
+	if acceptsGzip(r) {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Content-Length", strconv.Itoa(len(compressed)))
+		if r.Method == http.MethodGet {
+			_, _ = w.Write(compressed)
+		}
+		return
+	}
+	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+	if r.Method == http.MethodHead {
+		return
+	}
+	file, err := h.files.Open(rel)
+	if err != nil {
+		w.Header().Del("Content-Length")
+		http.NotFound(w, r)
+		return
+	}
+	defer file.Close()
+	_, _ = io.Copy(w, file)
 }
 
 func (h *Handler) serveIndex(w http.ResponseWriter, r *http.Request) {
@@ -125,6 +195,10 @@ func hashedAsset(rel string) bool {
 		return false
 	}
 	stem := base[:dot]
+	if base[dot:] == ".wasm" {
+		// wasm-bindgen 生成的文件以 -<hash>_bg.wasm 结尾。
+		stem = strings.TrimSuffix(stem, "_bg")
+	}
 	dash := strings.LastIndex(stem, "-")
 	if dash < 0 || len(stem)-dash-1 != 16 {
 		return false
@@ -169,16 +243,14 @@ func writeMaybeGzip(w http.ResponseWriter, r *http.Request, data []byte) {
 	if ext == "" {
 		ext = ".html"
 	}
-	canGzip := compressibleExt[ext] && len(data) > 1024 &&
-		strings.Contains(r.Header.Get("Accept-Encoding"), "gzip")
+	canGzip := compressibleExt[ext] && len(data) > 1024 && acceptsGzip(r)
 	w.Header().Add("Vary", "Accept-Encoding")
 	if !canGzip {
-		w.Header().Set("Content-Length", itoa(len(data)))
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 		_, _ = w.Write(data)
 		return
 	}
 	gz := gzip.NewWriter(w)
-	gz.Reset(w)
 	w.Header().Set("Content-Encoding", "gzip")
 	_, err := gz.Write(data)
 	if err == nil {
@@ -190,19 +262,25 @@ func writeMaybeGzip(w http.ResponseWriter, r *http.Request, data []byte) {
 	}
 }
 
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
+func acceptsGzip(r *http.Request) bool {
+	allowWildcard := false
+	for _, value := range r.Header.Values("Accept-Encoding") {
+		for item := range strings.SplitSeq(value, ",") {
+			encoding, params, _ := strings.Cut(item, ";")
+			encoding = strings.ToLower(strings.TrimSpace(encoding))
+			if encoding != "gzip" && encoding != "*" {
+				continue
+			}
+			quality := 1.0
+			if key, q, ok := strings.Cut(params, "="); ok && strings.EqualFold(strings.TrimSpace(key), "q") {
+				quality, _ = strconv.ParseFloat(strings.TrimSpace(q), 64)
+			}
+			allowed := quality > 0 && quality <= 1
+			if encoding == "gzip" {
+				return allowed
+			}
+			allowWildcard = allowed
+		}
 	}
-	var buf [20]byte
-	i := len(buf)
-	for n > 0 {
-		i--
-		buf[i] = byte('0' + n%10)
-		n /= 10
-	}
-	return string(buf[i:])
+	return allowWildcard
 }
-
-var _ = time.Now
-var _ io.Writer
