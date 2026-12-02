@@ -19,10 +19,6 @@ type scannerRow interface {
 	Scan(dest ...any) error
 }
 
-type ioReader interface {
-	Read(p []byte) (int, error)
-}
-
 // PreheatStatus 公开预热状态:Go 版尚未接入预热调度服务,按契约返回
 // not_preheated 终态(预热未启动;首页据此展示首次加载提示)。
 // Cache-Control: no-store 是契约。

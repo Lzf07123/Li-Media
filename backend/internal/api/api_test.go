@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -401,6 +402,118 @@ func TestPublicListDefaultsAndDraftVisibility(t *testing.T) {
 	}
 	if got := decodeDetail(t, detailRecorder); got != "memory not found" {
 		t.Fatalf("草稿详情 detail = %q", got)
+	}
+}
+
+func TestRemoteStreamDeliversCompleteBodies(t *testing.T) {
+	pool := apiTestPool(t)
+	settings := apiTestSettings(t, nil)
+	settings.BaiduAccessToken = "synthetic-stream-test"
+	settings.BaiduCredentialsPath = t.TempDir() + "/credentials.json"
+	settings.StreamUserConcurrencyLimit = 1
+	memoryID := uuid.New()
+	remoteID := uuid.NewString()
+	seedMemory(t, pool, memoryID, "published", settings.MediaDerivativeVersion)
+	if _, err := pool.Exec(t.Context(), "UPDATE memories SET kind = 'video' WHERE id = $1", memoryID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(t.Context(), `UPDATE memory_files SET remote_id = $1, mime_type = 'video/mp4',
+		browser_compatibility = 'supported' WHERE memory_id = $2`, remoteID, memoryID); err != nil {
+		t.Fatal(err)
+	}
+
+	video := strings.Repeat("0123456789", 7000)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/mp4")
+		switch r.Header.Get("Range") {
+		case "bytes=0-1023":
+			w.Header().Set("Content-Range", "bytes 0-1023/70000")
+			w.Header().Set("Content-Length", "1024")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = io.WriteString(w, video[:512])
+			w.(http.Flusher).Flush()
+		case "bytes=0-":
+			w.Header().Set("Content-Range", "bytes 0-69999/70000")
+			w.Header().Set("Content-Length", "70000")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = io.WriteString(w, video[:512])
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+		default:
+			http.ServeContent(w, r, "test.mp4", time.Time{}, strings.NewReader(video))
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	services.DownloadURLCache.Set(remoteID, upstream.URL)
+	t.Cleanup(func() { services.DownloadURLCache.Invalidate(remoteID) })
+
+	governor := services.NewTaskGovernor(settings)
+	memories := NewMemoriesHandler(settings, pool,
+		&repo.MemoryQuery{Pool: pool, DerivativeVersion: settings.MediaDerivativeVersion}, governor, nil)
+	router := (&Router{Memories: memories}).Handler()
+	finished := make(chan struct{}, 1)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			select {
+			case finished <- struct{}{}:
+			default:
+			}
+		}()
+		router.ServeHTTP(w, r)
+	}))
+	t.Cleanup(proxy.Close)
+	client := proxy.Client()
+	client.Timeout = 5 * time.Second
+	for _, tt := range []struct {
+		name, rangeHeader, contentRange, body string
+		status, contentLength                 int
+		truncated, cancel                     bool
+	}{
+		{name: "full", status: http.StatusOK, contentLength: len(video), body: video},
+		{name: "truncated", rangeHeader: "bytes=0-1023", contentRange: "bytes 0-1023/70000",
+			status: http.StatusPartialContent, contentLength: 1024, body: video[:512], truncated: true},
+		{name: "cancelled", rangeHeader: "bytes=0-", contentRange: "bytes 0-69999/70000",
+			status: http.StatusPartialContent, contentLength: len(video), body: video[:512], cancel: true},
+		{name: "range after cancellation", rangeHeader: "bytes=32000-65000", contentRange: "bytes 32000-65000/70000",
+			status: http.StatusPartialContent, contentLength: 33001, body: video[32000:65001]},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, proxy.URL+"/api/v1/memories/"+memoryID.String()+"/file", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Range", tt.rangeHeader)
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			reader := io.Reader(resp.Body)
+			if tt.cancel {
+				reader = io.LimitReader(reader, int64(len(tt.body)))
+			}
+			body, readErr := io.ReadAll(reader)
+			if tt.cancel {
+				cancel()
+			}
+			select {
+			case <-finished:
+			case <-time.After(5 * time.Second):
+				t.Fatal("代理没有结束请求")
+			}
+			if resp.StatusCode != tt.status || resp.ContentLength != int64(tt.contentLength) || resp.Header.Get("Content-Range") != tt.contentRange {
+				t.Fatalf("状态 = %d, Content-Length = %d, Content-Range = %q", resp.StatusCode, resp.ContentLength, resp.Header.Get("Content-Range"))
+			}
+			if string(body) != tt.body || (readErr != nil) != tt.truncated {
+				t.Fatalf("收到 %d 字节, 读取错误 %v, 预期 %d 字节", len(body), readErr, len(tt.body))
+			}
+		})
+	}
+	metrics := governor.Metrics.Snapshot()
+	if metrics["stream.completed"] != 2 || metrics["stream.failed"] != 1 || metrics["stream.cancelled"] != 1 {
+		t.Fatalf("流指标: %v", metrics)
 	}
 }
 

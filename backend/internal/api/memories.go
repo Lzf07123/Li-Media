@@ -4,6 +4,7 @@ package api
 import (
 	"context"
 	"errors"
+	"io"
 	"mime"
 	"net/http"
 	"os"
@@ -398,21 +399,24 @@ func (h *MemoriesHandler) Stream(w http.ResponseWriter, r *http.Request) {
 		taskHTTPError(w, err)
 		return
 	}
+	defer releaseSlot()
 
 	userKey := h.clientIP(r)
 	if !h.acquireUserSlot(userKey) {
-		releaseSlot()
 		h.Governor.Metrics.RecordRejected(services.TaskTypeStream)
 		w.Header().Set("Retry-After", "1")
 		ErrorDetail(w, http.StatusTooManyRequests, "同一用户的视频回退流已达上限")
 		return
 	}
-	releaseUser := h.releaseUserSlot(userKey)
+	defer h.releaseUserSlot(userKey)
 
 	client, err := h.Baidu.New()
 	if err != nil {
-		releaseSlot()
-		releaseUser()
+		if r.Context().Err() != nil {
+			h.Governor.Metrics.RecordCancelled(services.TaskTypeStream)
+			return
+		}
+		h.Governor.Metrics.RecordFailed(services.TaskTypeStream)
 		ErrorDetail(w, http.StatusBadGateway, err.Error())
 		return
 	}
@@ -420,11 +424,13 @@ func (h *MemoriesHandler) Stream(w http.ResponseWriter, r *http.Request) {
 	statusCode, contentLength, contentRange, contentType, body, openErr :=
 		client.OpenStream(r.Context(), deref(memoryFile.RemoteID), r.Header.Get("Range"))
 	if openErr != nil {
-		releaseSlot()
-		releaseUser()
+		if r.Context().Err() != nil {
+			h.Governor.Metrics.RecordCancelled(services.TaskTypeStream)
+			return
+		}
+		h.Governor.Metrics.RecordFailed(services.TaskTypeStream)
 		var baiduErr *services.BaiduPanError
 		if errors.As(openErr, &baiduErr) {
-			h.Governor.Metrics.RecordFailed(services.TaskTypeStream)
 			_ = h.updateStreamFailed(memoryFile.ID, baiduErr.Error())
 			detail := baiduErr.Error()
 			if detail == "" {
@@ -438,8 +444,8 @@ func (h *MemoriesHandler) Stream(w http.ResponseWriter, r *http.Request) {
 		taskHTTPError(w, openErr)
 		return
 	}
+	defer body.Close()
 
-	h.Governor.Metrics.RecordCompleted(services.TaskTypeStream)
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("Cache-Control", "no-store")
 	if contentRange != "" {
@@ -450,17 +456,21 @@ func (h *MemoriesHandler) Stream(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", contentType)
 	w.WriteHeader(statusOf(statusCode, contentRange))
+	if r.Method == http.MethodHead {
+		return
+	}
 
-	// 拷贝完成后释放槽位与用户计数;客户端断开也要保证释放。
-	finished := make(chan struct{})
-	go func() {
-		defer close(finished)
-		defer body.Close()
-		_, _ = copyBody(w, body, r)
-		releaseSlot()
-		releaseUser()
-	}()
-	_ = finished
+	written, copyErr := copyBody(w, body, r)
+	switch {
+	case copyErr == nil && (contentLength == nil || written == *contentLength):
+		h.Governor.Metrics.RecordCompleted(services.TaskTypeStream)
+	case r.Context().Err() != nil:
+		h.Governor.Metrics.RecordCancelled(services.TaskTypeStream)
+	default:
+		h.Governor.Metrics.RecordFailed(services.TaskTypeStream)
+		// 结束已发送响应头的失败流,避免分块响应被客户端当作完整文件。
+		panic(http.ErrAbortHandler)
+	}
 }
 
 func statusOf(statusCode int, contentRange string) int {
@@ -473,10 +483,10 @@ func statusOf(statusCode int, contentRange string) int {
 	return statusCode
 }
 
-func copyBody(w http.ResponseWriter, body ioReader, r *http.Request) (int64, error) {
+func copyBody(w http.ResponseWriter, body io.Reader, r *http.Request) (int64, error) {
 	buf := make([]byte, 32*1024)
 	var total int64
-	flusher, _ := w.(http.Flusher)
+	controller := http.NewResponseController(w)
 	for {
 		select {
 		case <-r.Context().Done():
@@ -485,13 +495,20 @@ func copyBody(w http.ResponseWriter, body ioReader, r *http.Request) (int64, err
 		}
 		n, err := body.Read(buf)
 		if n > 0 {
-			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
+			written, writeErr := w.Write(buf[:n])
+			total += int64(written)
+			if writeErr != nil {
 				return total, writeErr
 			}
-			if flusher != nil {
-				flusher.Flush()
+			if written != n {
+				return total, io.ErrShortWrite
 			}
-			total += int64(n)
+			if flushErr := controller.Flush(); flushErr != nil && !errors.Is(flushErr, http.ErrNotSupported) {
+				return total, flushErr
+			}
+		}
+		if err == io.EOF {
+			return total, nil
 		}
 		if err != nil {
 			return total, err
@@ -509,14 +526,12 @@ func (h *MemoriesHandler) acquireUserSlot(userKey string) bool {
 	return true
 }
 
-func (h *MemoriesHandler) releaseUserSlot(userKey string) func() {
-	return func() {
-		h.streamMu.Lock()
-		defer h.streamMu.Unlock()
-		h.streamUsers[userKey]--
-		if h.streamUsers[userKey] <= 0 {
-			delete(h.streamUsers, userKey)
-		}
+func (h *MemoriesHandler) releaseUserSlot(userKey string) {
+	h.streamMu.Lock()
+	defer h.streamMu.Unlock()
+	h.streamUsers[userKey]--
+	if h.streamUsers[userKey] <= 0 {
+		delete(h.streamUsers, userKey)
 	}
 }
 

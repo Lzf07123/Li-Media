@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"path"
@@ -21,6 +22,47 @@ import (
 )
 
 const MediaUserAgent = "netdisk; BaiduNetdisk"
+
+const mediaReadIdleTimeout = 30 * time.Second
+
+var baiduMediaHTTPClient = newBaiduMediaHTTPClient()
+
+func newBaiduMediaHTTPClient() *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	transport.ResponseHeaderTimeout = 15 * time.Second
+	return &http.Client{Transport: transport}
+}
+
+type baiduMediaBody struct {
+	io.ReadCloser
+	ctx    context.Context
+	cancel context.CancelCauseFunc
+	timer  *time.Timer
+}
+
+func (b *baiduMediaBody) Read(p []byte) (int, error) {
+	if err := context.Cause(b.ctx); err != nil {
+		return 0, err
+	}
+	// 每次读取有独立的空闲期限,持续有数据时不限制传输总时长。
+	if b.timer == nil {
+		b.timer = time.AfterFunc(mediaReadIdleTimeout, func() { b.cancel(context.DeadlineExceeded) })
+	} else {
+		b.timer.Reset(mediaReadIdleTimeout)
+	}
+	n, err := b.ReadCloser.Read(p)
+	if !b.timer.Stop() {
+		b.cancel(context.DeadlineExceeded)
+		return n, context.Cause(b.ctx)
+	}
+	return n, err
+}
+
+func (b *baiduMediaBody) Close() error {
+	b.cancel(nil)
+	return b.ReadCloser.Close()
+}
 
 // BaiduPanError 网盘返回不可用响应。
 type BaiduPanError struct{ Msg string }
@@ -371,8 +413,10 @@ func (c *BaiduPanClient) OpenStream(ctx context.Context, remoteID, rangeHeader s
 		return 0, nil, "", "", nil, err
 	}
 	downloadURL := c.withCurrentAccessToken(rawDownloadURL)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
+	streamCtx, cancel := context.WithCancelCause(ctx)
+	req, err := http.NewRequestWithContext(streamCtx, http.MethodGet, downloadURL, nil)
 	if err != nil {
+		cancel(nil)
 		c.InvalidateDownloadURL(remoteID)
 		return 0, nil, "", "", nil, baiduPanError("远程文件暂时无法读取")
 	}
@@ -380,8 +424,12 @@ func (c *BaiduPanClient) OpenStream(ctx context.Context, remoteID, rangeHeader s
 		req.Header.Set(k, v)
 	}
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := baiduMediaHTTPClient.Do(req)
 	if err != nil {
+		cancel(nil)
+		if ctx.Err() != nil {
+			return 0, nil, "", "", nil, ctx.Err()
+		}
 		// 下载 URL 内嵌 access_token:不携带原始异常,避免凭证进日志。
 		c.InvalidateDownloadURL(remoteID)
 		return 0, nil, "", "", nil, baiduPanError("远程文件暂时无法读取")
@@ -389,6 +437,7 @@ func (c *BaiduPanClient) OpenStream(ctx context.Context, remoteID, rangeHeader s
 	if resp.StatusCode >= 400 {
 		status := resp.StatusCode
 		resp.Body.Close()
+		cancel(nil)
 		c.InvalidateDownloadURL(remoteID)
 		return 0, nil, "", "", nil, transportError(status)
 	}
@@ -404,7 +453,8 @@ func (c *BaiduPanClient) OpenStream(ctx context.Context, remoteID, rangeHeader s
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
-	return resp.StatusCode, contentLength, contentRange, contentType, resp.Body, nil
+	body := &baiduMediaBody{ReadCloser: resp.Body, ctx: streamCtx, cancel: cancel}
+	return resp.StatusCode, contentLength, contentRange, contentType, body, nil
 }
 
 // ResolveDownloadURL 缓存优先,冷缓存单次 filemetas 取 dlink。
