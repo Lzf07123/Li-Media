@@ -111,11 +111,11 @@ pub fn SpaceGallery(
         let loading_more_ref = loading_more_ref.clone();
         Arc::new(
         move |page: u32, replace: bool| {
-            let token = request_token_ref.load(Ordering::Relaxed) + 1;
-            request_token_ref.store(token, Ordering::Relaxed);
             if !replace && loading_more_ref.load(Ordering::Relaxed) {
                 return;
             }
+            let token = request_token_ref.load(Ordering::Relaxed) + 1;
+            request_token_ref.store(token, Ordering::Relaxed);
 
             if replace {
                 is_loading.set(true);
@@ -225,6 +225,7 @@ pub fn SpaceGallery(
 
     let load_next_page: Arc<dyn Fn() + Send + Sync> = Arc::new({
         let load_page = load_page.clone();
+        let page_ref = page_ref.clone();
         move || {
             if is_loading.get_untracked()
                 || is_loading_more.get_untracked()
@@ -259,7 +260,7 @@ pub fn SpaceGallery(
         });
     }
 
-    // flat 续载:尾哨兵进入视口时拉下一页。
+    // flat 续载:尾哨兵进入 600px 预加载范围时拉下一页。
     {
         let load_next_page = load_next_page.clone();
         Effect::new(move |_| {
@@ -279,23 +280,25 @@ pub fn SpaceGallery(
             > = Closure::new(
                 move |entries: Vec<web_sys::IntersectionObserverEntry>,
                       _observer: web_sys::IntersectionObserver| {
-                    load_next_page();
-                    let _ = &entries;
+                    if entries.iter().any(|entry| entry.is_intersecting()) {
+                        load_next_page();
+                    }
                 },
             );
             let options = web_sys::IntersectionObserverInit::new();
             options.set_root_margin("600px 0px");
-            match web_sys::IntersectionObserver::new_with_options(
+            if let Ok(observer) = web_sys::IntersectionObserver::new_with_options(
                 callback.as_ref().unchecked_ref(),
                 &options,
             ) {
-                Ok(observer) => {
-                    observer.observe(node.unchecked_ref::<web_sys::Element>());
-                    std::mem::forget(callback);
-                    let observer = send_wrapper::SendWrapper::new(observer);
-                    on_cleanup(move || observer.disconnect());
-                }
-                Err(_) => std::mem::forget(callback),
+                observer.observe(node.unchecked_ref::<web_sys::Element>());
+                let observer = send_wrapper::SendWrapper::new(observer);
+                let callback = send_wrapper::SendWrapper::new(callback);
+                on_cleanup(move || {
+                    observer.disconnect();
+                    observer.take_records();
+                    drop(callback);
+                });
             }
         });
     }
@@ -722,6 +725,11 @@ pub fn SpaceGallery(
         let load_page = load_page.clone();
         move |_: web_sys::MouseEvent| load_page(1, true)
     };
+    let retry_more = {
+        let load_page = load_page.clone();
+        let page_ref = page_ref.clone();
+        move |_: web_sys::MouseEvent| load_page(page_ref.load(Ordering::Relaxed) + 1, false)
+    };
     let exit_click = move |_: web_sys::MouseEvent| on_exit_space.run(());
     let kind_all_click = move |_: web_sys::MouseEvent| on_kind_change.run(None);
     let kind_photo_click = move |_: web_sys::MouseEvent| on_kind_change.run(Some("photo".to_string()));
@@ -827,6 +835,27 @@ pub fn SpaceGallery(
                             (flat.get() && has_more.get()).then(|| {
                                 view! {
                                     <div aria-hidden="true" class="canvas-sentinel" node_ref={tail_sentinel_ref} />
+                                }
+                            })
+                        }}
+                        {move || {
+                            let retry_more = retry_more.clone();
+                            if !flat.get() || is_loading_more.get() {
+                                return None;
+                            }
+                            more_error.get().map(move |message| {
+                                view! {
+                                    <Notice tone={NoticeTone::Error}>
+                                        <span>{message}</span>
+                                        <Button
+                                            class="ml-2"
+                                            disabled={false}
+                                            on_click={Callback::new(retry_more)}
+                                            variant={ButtonVariant::Secondary}
+                                        >
+                                            {copy::LOAD_FAILED_ACTION}
+                                        </Button>
+                                    </Notice>
                                 }
                             })
                         }}

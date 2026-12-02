@@ -687,6 +687,62 @@ test("search, kind filter and refresh share one toolbar row", async ({ page }) =
   expect(buttonHeight).toBeLessThanOrEqual(32.01);
 });
 
+test("flat timeline requests the next page only near its tail", async ({ page }) => {
+  const requestedPages: number[] = [];
+  const items = Array.from({ length: 54 }, (_, index) => ({
+    ...memory,
+    id: `0e1c6c1d-34a4-459b-8f85-${String(index).padStart(12, "0")}`,
+  }));
+  await mockMemoryRoutes(page);
+  await page.route(/\/api\/v1\/memories\?/, async (route) => {
+    const url = new URL(route.request().url());
+    const pageNumber = Number(url.searchParams.get("page") ?? "1");
+    requestedPages.push(pageNumber);
+    if (pageNumber === 3 && requestedPages.filter((requested) => requested === 3).length === 1) {
+      await route.fulfill({ status: 503, json: { detail: "unavailable" } });
+      return;
+    }
+    await route.fulfill({
+      json: {
+        ...memoryList,
+        items: items.slice((pageNumber - 1) * 18, pageNumber * 18),
+        total: items.length,
+        page: pageNumber,
+        page_size: 18,
+      },
+    });
+  });
+  await page.setViewportSize({ width: 1000, height: 700 });
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.goto("/?view=space");
+
+  const timeline = page.locator('.space-stage[data-flat="true"]');
+  const panes = timeline.locator(".space-pane");
+  const tail = timeline.locator(".canvas-sentinel");
+  await expect(panes).toHaveCount(18);
+  await expect
+    .poll(() => tail.evaluate((element) => element.getBoundingClientRect().top - innerHeight))
+    .toBeGreaterThan(600);
+  // 给浏览器一次离屏哨兵的初始观察回调。
+  await page.evaluate(() => new Promise<void>((resolve) => {
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+  }));
+  expect(requestedPages).toEqual([1]);
+
+  await tail.evaluate((element) => element.scrollIntoView());
+  await expect(panes).toHaveCount(36);
+  expect(requestedPages).toEqual([1, 2]);
+
+  await tail.evaluate((element) => element.scrollIntoView());
+  const retry = timeline.getByRole("button", { name: "重新加载", exact: true });
+  await expect(retry).toBeVisible();
+  await expect(panes).toHaveCount(36);
+  expect(requestedPages).toEqual([1, 2, 3]);
+  await retry.click();
+  await expect(panes).toHaveCount(54);
+  expect(requestedPages).toEqual([1, 2, 3, 3]);
+});
+
 test("infinite canvas appends segmented thumbnail pages while scrolling", async ({ page }) => {
   const requestedPages: string[] = [];
   let releasePageTwo: (() => void) | undefined;
