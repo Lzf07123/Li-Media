@@ -45,6 +45,7 @@ function memory(id: string, index: number) {
 type MockLibraryOptions = {
   /** 第二页响应延迟：覆盖查看器「正在加载更多回忆」提示 */
   page2DelayMs?: number;
+  failPage2Once?: boolean;
   /** /file 响应延迟：视频播放测试中避免假缓冲先触发 error */
   fileDelayMs?: number;
   /** 按零起索引覆盖 memory 字段（地点、视频类型等） */
@@ -59,6 +60,8 @@ type MockLibraryOptions = {
 async function mockLibrary(page: Page, total: number, options: MockLibraryOptions = {}) {
   const pageSize = 18;
   const requestedPages: number[] = [];
+  const requestedSorts: (string | null)[] = [];
+  let failPage2 = options.failPage2Once ?? false;
   // 第 2 页门闩：并发负载下画布哨兵可能在查看器打开前就请求第 2 页，
   // 「1 / 18」等断言便会被「1 / 20」打破。请求可提前到达但响应挂起，
   // 用例在临近触发续载时放行，两种时序下断言均成立。
@@ -78,6 +81,7 @@ async function mockLibrary(page: Page, total: number, options: MockLibraryOption
     const url = new URL(route.request().url());
     const page = Number(url.searchParams.get("page") ?? "1");
     requestedPages.push(page);
+    requestedSorts.push(url.searchParams.get("sort"));
     const start = (page - 1) * pageSize;
     const items = Array.from(
       { length: Math.min(pageSize, total - start) },
@@ -85,6 +89,11 @@ async function mockLibrary(page: Page, total: number, options: MockLibraryOption
     );
     if (page === 2) {
       await page2Gate;
+      if (failPage2) {
+        failPage2 = false;
+        await route.fulfill({ status: 503, json: { detail: "unavailable" } });
+        return;
+      }
     }
     if (page === 2 && options.page2DelayMs) {
       await new Promise((resolve) => setTimeout(resolve, options.page2DelayMs));
@@ -142,7 +151,7 @@ async function mockLibrary(page: Page, total: number, options: MockLibraryOption
     await route.fallback();
   });
 
-  return { requestedPagesRef: () => requestedPages, armPage2: releasePage2, itemAt };
+  return { requestedPagesRef: () => requestedPages, requestedSorts, armPage2: releasePage2, itemAt };
 }
 
 async function openViewerOnFirstCard(page: Page) {
@@ -229,6 +238,44 @@ test("viewer auto-loads the next page near the loaded end and reaches library en
   }
   await expect(page.locator(".photo-viewer-nav-next")).toHaveCount(0);
   expect(requestedPagesRef().filter((value) => value === 2)).toHaveLength(1);
+});
+
+test("timeline viewer preloads the next batch and can retry without closing", async ({ page }) => {
+  const { requestedPagesRef, requestedSorts, armPage2, itemAt } = await mockLibrary(page, 20, {
+    failPage2Once: true,
+  });
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.goto(`/?view=space&viewer=${itemAt(0).id}`);
+
+  const viewer = page.getByRole("dialog");
+  const counter = viewer.locator(".viewer-counter");
+  await expect(counter).toHaveText("1 / 20");
+  for (let position = 2; position <= 12; position += 1) {
+    await page.keyboard.press("ArrowRight");
+    await expect(counter).toHaveText(`${position} / 20`);
+  }
+  expect(requestedPagesRef()).toEqual([1]);
+
+  await page.keyboard.press("ArrowRight");
+  await expect.poll(requestedPagesRef).toEqual([1, 2]);
+  await expect(viewer.locator(".viewer-load-pill")).toHaveCount(0);
+  for (let position = 14; position <= 18; position += 1) {
+    await page.keyboard.press("ArrowRight");
+    await expect(counter).toHaveText(`${position} / 20`);
+  }
+  await expect(viewer.locator(".viewer-load-pill")).toHaveText("正在加载更多回忆");
+  armPage2();
+  await viewer.getByRole("button", { name: "重新加载", exact: true }).click();
+  await expect(viewer.locator(".photo-viewer-nav-next")).toBeVisible();
+  await expect(counter).toHaveText("18 / 20");
+  expect(requestedPagesRef()).toEqual([1, 2, 2]);
+  expect(requestedSorts).toEqual(["captured_desc", "captured_desc", "captured_desc"]);
+
+  await page.keyboard.press("ArrowRight");
+  await expect(counter).toHaveText("19 / 20");
+  await page.keyboard.press("ArrowRight");
+  await expect(counter).toHaveText("20 / 20");
+  await expect(viewer.locator(".photo-viewer-nav-next")).toHaveCount(0);
 });
 
 test("viewer shows title, location and captured date as caption", async ({ page }) => {

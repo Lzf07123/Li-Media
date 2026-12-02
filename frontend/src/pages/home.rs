@@ -18,7 +18,7 @@ use crate::brand::{copy, Brand};
 use crate::components::hero_feature::HeroFeature;
 use crate::components::media_viewer::{MediaViewer, ViewerPosition};
 use crate::components::memory_card::{CanvasCardObservers, MemoryCard};
-use crate::components::space::space_gallery::SpaceGallery;
+use crate::components::space::space_gallery::{SpaceGallery, SpacePagination};
 use crate::components::ui::blur_text::{BlurText, BlurTextTag};
 use crate::components::ui::button::{Button, ButtonVariant};
 use crate::components::ui::empty_state::EmptyState;
@@ -257,6 +257,8 @@ pub fn HomePage() -> impl IntoView {
     // 回廊已载条目上报:查看器在此视图下从回廊列表解析相邻内容与位置。
     let space_items: RwSignal<Vec<MemorySummary>> = RwSignal::new(Vec::new());
     let space_total = RwSignal::new(0u32);
+    let space_pagination = RwSignal::new(SpacePagination::Idle);
+    let retry_space_page = Trigger::new();
     // 3D 沉浸态(flat 时间线不算):驱动页眉压图配色与页脚隐藏。
     let space_immersive = RwSignal::new(false);
     // 列表用手动守卫写入:reactive_graph 的 set 无相等性短路,无限加载
@@ -974,11 +976,9 @@ pub fn HomePage() -> impl IntoView {
     // 直链 viewer:内容不在已载列表时单查一次。
     Effect::new(move || {
         let viewer = viewer_id.get();
-        let list = viewer_memories.get();
-        let in_list = viewer
-            .as_ref()
-            .map(|id| list.iter().any(|memory| &memory.id == id))
-            .unwrap_or(false);
+        let in_list = viewer.as_ref().is_some_and(|id| {
+            viewer_memories.with(|list| list.iter().any(|memory| &memory.id == id))
+        });
         if viewer.is_none() || in_list {
             return;
         }
@@ -1289,29 +1289,26 @@ pub fn HomePage() -> impl IntoView {
     let active_memory = Memo::new(move |_| {
         let viewer = viewer_id.get();
         let from_list = viewer.and_then(|id| {
-            viewer_memories
-                .get()
-                .into_iter()
-                .find(|memory| memory.id == id)
+            viewer_memories.with(|list| list.iter().find(|memory| memory.id == id).cloned())
         });
         from_list.or_else(|| direct_memory.get())
     });
     let active_memory_index = Memo::new(move |_| match active_memory.get() {
         Some(active) => viewer_memories
-            .get()
-            .iter()
-            .position(|memory| memory.id == active.id)
+            .with(|list| list.iter().position(|memory| memory.id == active.id))
             .map(|index| index as i64)
             .unwrap_or(-1),
         None => -1,
     });
     let viewer_neighbors = Memo::new(move |_| {
-        let index = active_memory_index.get();
-        let list = viewer_memories.get();
-        let previous = (index > 0).then(|| list[(index - 1) as usize].clone());
-        let next = ((index >= 0) && ((index as usize) + 1 < list.len()))
-            .then(|| list[(index + 1) as usize].clone());
-        [previous, next].into_iter().flatten().collect::<Vec<MemorySummary>>()
+        let Ok(index) = usize::try_from(active_memory_index.get()) else {
+            return Vec::new();
+        };
+        viewer_memories.with(|list| {
+            let previous = index.checked_sub(1).and_then(|offset| list.get(offset));
+            let next = list.get(index + 1);
+            [previous, next].into_iter().flatten().cloned().collect()
+        })
     });
 
     // 查看器翻页回调:相邻内容按需取自 viewer_neighbors(信号实时读取,
@@ -1344,9 +1341,19 @@ pub fn HomePage() -> impl IntoView {
         (active_memory_index.get() > 0).then_some(viewer_on_prev)
     });
 
-    // 查看器接近已加载末尾时自动续载:翻到画布边界前先追加下一页;
-    // loadNextPage 内部守卫防并发与重复。
+    let space_viewer_index = Signal::derive(move || {
+        if is_space_view.get() && viewer_id.with(Option::is_some) {
+            usize::try_from(active_memory_index.get()).ok()
+        } else {
+            None
+        }
+    });
+
+    // 网格查看器沿用网格分页；回廊查看器的位置交给 SpaceGallery 续载。
     Effect::new(move || {
+        if is_space_view.get() {
+            return;
+        }
         let viewer = viewer_id.get();
         let index = active_memory_index.get();
         let length = viewer_memories.with(Vec::len);
@@ -1420,15 +1427,33 @@ pub fn HomePage() -> impl IntoView {
             total: viewer_total.get(),
         })
     });
+    let space_viewer_at_tail = Memo::new(move |_| {
+        space_viewer_index
+            .get()
+            .is_some_and(|index| index + 2 >= space_items.with(Vec::len))
+    });
+    let viewer_loading_more = Signal::derive(move || {
+        if is_space_view.get() {
+            space_viewer_at_tail.get() && space_pagination.get() == SpacePagination::Loading
+        } else {
+            is_loading_more.get()
+        }
+    });
+    let retry_space = Callback::new(move |_: ()| retry_space_page.notify());
+    let viewer_retry_more = Signal::derive(move || {
+        (space_viewer_at_tail.get() && space_pagination.get() == SpacePagination::Failed)
+            .then_some(retry_space)
+    });
     let viewer_node = move || {
         has_viewer_memory.get().then(|| {
             view! {
                 <MediaViewer
-                    is_loading_more={is_loading_more}
+                    is_loading_more={viewer_loading_more}
                     memory={viewer_memory}
                     on_close={close_viewer}
                     on_next={viewer_nav_next}
                     on_prev={viewer_nav_prev}
+                    on_retry_more={viewer_retry_more}
                     position={viewer_position}
                     prefetch_targets={viewer_neighbors}
                 />
@@ -1470,6 +1495,9 @@ pub fn HomePage() -> impl IntoView {
                             )}
                             on_kind_change={change_kind}
                             on_open_viewer={on_open_viewer}
+                            pagination={space_pagination}
+                            retry_page={retry_space_page}
+                            viewer_index={space_viewer_index}
                         />
                         {move || viewer_missing_node()}
                         {move || viewer_node()}

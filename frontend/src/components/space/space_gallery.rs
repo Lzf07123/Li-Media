@@ -6,7 +6,7 @@
 // 积分,直写窗口内元素 transform/opacity(camera.rs)。
 // 共享状态用 Arc<Mutex>/Atomic:动态视图闭包与回调要求 Send+Sync。
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use leptos::prelude::*;
@@ -33,8 +33,15 @@ const SPACE_PAGE_SIZE: u32 = 18;
 const MOUNT_BUFFER: i64 = 5;
 /// 近景升档半径:落定档位 ±2 档取 480px
 const NEAR_RANGE: i64 = 2;
-/// 相机落定档位距已载末尾 ≤4 档时续载下一页
-const LOAD_MORE_AHEAD: i64 = 4;
+/// 进入已载列表最后 6 项时续载，给快翻和连续滚动留出余量。
+const LOAD_MORE_AHEAD: usize = 6;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SpacePagination {
+    Idle,
+    Loading,
+    Failed,
+}
 
 const NAVIGATION_KEYS: [&str; 6] = [
     "ArrowDown",
@@ -62,16 +69,19 @@ pub fn SpaceGallery(
     on_kind_change: Callback<Option<String>>,
     /// 已载条目上报:供首页查看器在回廊场景下解析相邻内容与位置
     on_items_change: Callback<(Vec<MemorySummary>, u32)>,
+    #[prop(into)] viewer_index: Signal<Option<usize>>,
+    pagination: RwSignal<SpacePagination>,
+    retry_page: Trigger,
     /// 3D 沉浸态上报:驱动页眉压图配色与页脚隐藏(flat 时间线不沉浸)
     on_immersive_change: Callback<bool>,
 ) -> impl IntoView {
     // —— 数据状态 ——
     let items: RwSignal<Vec<MemorySummary>> = RwSignal::new(Vec::new());
     let total = RwSignal::new(0u32);
+    let page_loaded = RwSignal::new(0u32);
+    let has_more = RwSignal::new(false);
     let is_loading = RwSignal::new(true);
-    let is_loading_more = RwSignal::new(false);
     let error: RwSignal<Option<String>> = RwSignal::new(None);
-    let more_error: RwSignal<Option<String>> = RwSignal::new(None);
     // —— 相机/交互状态 ——
     let focus_index = RwSignal::new(0usize);
     let settled_index: RwSignal<Option<usize>> = RwSignal::new(None);
@@ -88,9 +98,14 @@ pub fn SpaceGallery(
     let live_region_ref = NodeRef::<leptos::html::P>::new();
     let fog_targets: FogTargets = Arc::new(Mutex::new(Vec::new()));
     let count_ref: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
-    let page_ref: Arc<AtomicU32> = Arc::new(AtomicU32::new(1));
     let request_token_ref: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
-    let loading_more_ref: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+    on_cleanup({
+        let request_token_ref = request_token_ref.clone();
+        move || {
+            request_token_ref.fetch_add(1, Ordering::Relaxed);
+            let _ = pagination.try_set(SpacePagination::Idle);
+        }
+    });
     // 焦点锚点(挂载窗口):键盘保有,初值 -1 表示无(信号:参与挂载窗口重算)
     let focused_index_ref = RwSignal::new(-1i64);
     // 焦点档位(两段式交互:点中焦点 pane 打开查看器)
@@ -107,43 +122,32 @@ pub fn SpaceGallery(
     // append 防并发;replace(切类型/重试)必须随时可打断在途的 append。
     let load_page: Arc<dyn Fn(u32, bool) + Send + Sync> = {
         let request_token_ref = request_token_ref.clone();
-        let page_ref = page_ref.clone();
-        let loading_more_ref = loading_more_ref.clone();
-        Arc::new(
-        move |page: u32, replace: bool| {
-            if !replace && loading_more_ref.load(Ordering::Relaxed) {
+        Arc::new(move |page: u32, replace: bool| {
+            if !replace
+                && (is_loading.get_untracked()
+                    || pagination.get_untracked() == SpacePagination::Loading)
+            {
                 return;
             }
-            let token = request_token_ref.load(Ordering::Relaxed) + 1;
-            request_token_ref.store(token, Ordering::Relaxed);
+            let token = request_token_ref.fetch_add(1, Ordering::Relaxed) + 1;
 
             if replace {
                 is_loading.set(true);
+                pagination.set(SpacePagination::Idle);
+                has_more.set(false);
+                error.set(None);
                 items.set(Vec::new());
                 total.set(0);
                 focus_index.set(0);
                 settled_index.set(None);
                 focused_index_ref.set(-1);
             } else {
-                is_loading_more.set(true);
-                loading_more_ref.store(true, Ordering::Relaxed);
+                pagination.set(SpacePagination::Loading);
             }
 
             let kind_value = kind.get_untracked();
-            let state_refs = (
-                request_token_ref.clone(),
-                page_ref.clone(),
-                items,
-                total,
-                is_loading,
-                is_loading_more,
-                loading_more_ref.clone(),
-                error,
-                more_error,
-            );
+            let request_token_ref = request_token_ref.clone();
             wasm_bindgen_futures::spawn_local(async move {
-                let (request_token_ref, page_ref, items, total, is_loading, is_loading_more, loading_more_ref, error, more_error) =
-                    state_refs;
                 let result = api::get_memories(
                     kind_value.as_deref(),
                     None,
@@ -158,15 +162,17 @@ pub fn SpaceGallery(
                 }
                 match result {
                     Ok(data) => {
-                        page_ref.store(page, Ordering::Relaxed);
+                        page_loaded.set(page);
+                        has_more.set(
+                            !data.items.is_empty()
+                                && page.saturating_mul(SPACE_PAGE_SIZE) < data.total,
+                        );
                         if replace {
                             items.set(data.items);
                         } else {
-                            let known: HashSet<String> = items
-                                .get()
-                                .iter()
-                                .map(|memory| memory.id.clone())
-                                .collect();
+                            let known: HashSet<String> = items.with(|current| {
+                                current.iter().map(|memory| memory.id.clone()).collect()
+                            });
                             items.update(|current| {
                                 for memory in data.items {
                                     if !known.contains(&memory.id) {
@@ -176,23 +182,16 @@ pub fn SpaceGallery(
                             });
                         }
                         total.set(data.total);
-                        error.set(None);
-                        more_error.set(None);
+                        pagination.set(SpacePagination::Idle);
                     }
-                    Err(_) => {
-                        if replace {
-                            error.set(Some(copy::LOAD_FAILED.to_string()));
-                        } else {
-                            more_error.set(Some(copy::LOAD_MORE_FAILED.to_string()));
-                        }
-                    }
+                    Err(_) if replace => error.set(Some(copy::LOAD_FAILED.to_string())),
+                    Err(_) => pagination.set(SpacePagination::Failed),
                 }
-                is_loading.set(false);
-                is_loading_more.set(false);
-                loading_more_ref.store(false, Ordering::Relaxed);
+                if replace {
+                    is_loading.set(false);
+                }
             });
-        },
-        )
+        })
     };
 
     // 类型变化重新拉取第一页(URL ?kind 切换,画廊不重建)。
@@ -218,43 +217,37 @@ pub fn SpaceGallery(
         on_items_change.run((current_items, total_value));
     });
 
-    let has_more = Memo::new(move |_| {
-        let length = items.with(Vec::len);
-        length > 0 && (length as u32) < total.get()
-    });
-
     let load_next_page: Arc<dyn Fn() + Send + Sync> = Arc::new({
         let load_page = load_page.clone();
-        let page_ref = page_ref.clone();
         move || {
-            if is_loading.get_untracked()
-                || is_loading_more.get_untracked()
-                || more_error.get_untracked().is_some()
-                || !has_more.get_untracked()
-            {
-                return;
+            if has_more.get_untracked() && pagination.get_untracked() == SpacePagination::Idle {
+                load_page(page_loaded.get_untracked() + 1, false);
             }
-            load_page(
-                page_ref.load(Ordering::Relaxed) + 1,
-                false,
-            );
         }
     });
 
-    // 3D 续载:相机落定档位接近已载末尾时拉下一页(行进 sentinel)。
+    {
+        let load_page = load_page.clone();
+        Effect::new(move |_| {
+            retry_page.track();
+            if has_more.get_untracked() && pagination.get_untracked() == SpacePagination::Failed {
+                load_page(page_loaded.get_untracked() + 1, false);
+            }
+        });
+    }
+
+    // 查看器和 3D 舞台共享回廊分页。舞台跟随实时档位，无需等相机停稳。
     {
         let load_next_page = load_next_page.clone();
         Effect::new(move |_| {
-            let flat_now = flat.get();
-            let length = items.with(Vec::len) as i64;
-            let settled = settled_index.get();
-            if flat_now {
+            let view_index = viewer_index.get();
+            let stage_index = (!flat.get()).then(|| focus_index.get());
+            let length = items.with(Vec::len);
+            if length == 0 || !has_more.get() || pagination.get() != SpacePagination::Idle {
                 return;
             }
-            let Some(settled) = settled else {
-                return;
-            };
-            if settled as i64 >= length - LOAD_MORE_AHEAD {
+            let near_end = |index| index >= length.saturating_sub(LOAD_MORE_AHEAD);
+            if view_index.is_some_and(near_end) || stage_index.is_some_and(near_end) {
                 load_next_page();
             }
         });
@@ -267,10 +260,9 @@ pub fn SpaceGallery(
             let flat_now = flat.get();
             let node = tail_sentinel_ref.get();
             let loading = is_loading.get();
-            let loading_more = is_loading_more.get();
-            let has_more_error = more_error.get().is_some();
+            let can_load = pagination.get() == SpacePagination::Idle;
             let more = has_more.get();
-            if !flat_now || node.is_none() || loading || loading_more || has_more_error || !more {
+            if !flat_now || node.is_none() || loading || !can_load || !more {
                 return;
             }
             let node = node.unwrap();
@@ -725,11 +717,6 @@ pub fn SpaceGallery(
         let load_page = load_page.clone();
         move |_: web_sys::MouseEvent| load_page(1, true)
     };
-    let retry_more = {
-        let load_page = load_page.clone();
-        let page_ref = page_ref.clone();
-        move |_: web_sys::MouseEvent| load_page(page_ref.load(Ordering::Relaxed) + 1, false)
-    };
     let exit_click = move |_: web_sys::MouseEvent| on_exit_space.run(());
     let kind_all_click = move |_: web_sys::MouseEvent| on_kind_change.run(None);
     let kind_photo_click = move |_: web_sys::MouseEvent| on_kind_change.run(Some("photo".to_string()));
@@ -839,27 +826,6 @@ pub fn SpaceGallery(
                             })
                         }}
                         {move || {
-                            let retry_more = retry_more.clone();
-                            if !flat.get() || is_loading_more.get() {
-                                return None;
-                            }
-                            more_error.get().map(move |message| {
-                                view! {
-                                    <Notice tone={NoticeTone::Error}>
-                                        <span>{message}</span>
-                                        <Button
-                                            class="ml-2"
-                                            disabled={false}
-                                            on_click={Callback::new(retry_more)}
-                                            variant={ButtonVariant::Secondary}
-                                        >
-                                            {copy::LOAD_FAILED_ACTION}
-                                        </Button>
-                                    </Notice>
-                                }
-                            })
-                        }}
-                        {move || {
                             (flat.get() && !has_more.get() && !items.get().is_empty()).then(|| {
                                 view! {
                                     <p class="space-end-note py-6 text-center">{copy::CANVAS_END}</p>
@@ -871,6 +837,50 @@ pub fn SpaceGallery(
                 {move || {
                     (!flat.get()).then(|| {
                         view! { <div aria-hidden="true" class="space-scrim" /> }
+                    })
+                }}
+                {move || {
+                    let status = pagination.get();
+                    let flat_now = flat.get();
+                    if status == SpacePagination::Idle
+                        || viewer_index.get().is_some()
+                        || (!flat_now && focus_index.get() + 2 < items.with(Vec::len))
+                    {
+                        return None;
+                    }
+                    Some(view! {
+                        <div
+                            class={if flat_now { "mt-4 flex justify-center" } else { "space-hint" }}
+                            style={(status == SpacePagination::Failed).then_some("pointer-events: auto")}
+                            on:pointerdown=move |event: web_sys::PointerEvent| event.stop_propagation()
+                            on:pointerup=move |event: web_sys::PointerEvent| event.stop_propagation()
+                            on:click=move |event: web_sys::MouseEvent| event.stop_propagation()
+                        >
+                            {if status == SpacePagination::Loading {
+                                view! { <Notice>{copy::LOADING_MORE_LIBRARY}</Notice> }.into_any()
+                            } else {
+                                view! {
+                                    <Notice tone={NoticeTone::Error}>
+                                        <span>{copy::LOAD_MORE_FAILED}</span>
+                                        <Button
+                                            class="ml-2"
+                                            disabled={false}
+                                            on_click={Callback::new(move |_: web_sys::MouseEvent| {
+                                                if let Some(stage) = stage_ref.get_untracked() {
+                                                    let options = web_sys::FocusOptions::new();
+                                                    options.set_prevent_scroll(true);
+                                                    let _ = stage.focus_with_options(&options);
+                                                }
+                                                retry_page.notify();
+                                            })}
+                                            variant={ButtonVariant::Secondary}
+                                        >
+                                            {copy::LOAD_FAILED_ACTION}
+                                        </Button>
+                                    </Notice>
+                                }.into_any()
+                            }}
+                        </div>
                     })
                 }}
                 {move || {

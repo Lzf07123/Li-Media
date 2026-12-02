@@ -14,6 +14,7 @@ use wasm_bindgen::{closure::Closure, JsCast};
 use crate::api::types::MemorySummary;
 use crate::api::{resolve_thumbnail_url, resolve_trusted_media_url};
 use crate::brand::copy;
+use crate::components::ui::button::{Button, ButtonVariant};
 use crate::components::ui::icons::{
     icon_chevron_left, icon_chevron_right, icon_download, icon_link_2, icon_play,
     icon_refresh_cw, icon_triangle_alert, icon_x,
@@ -139,8 +140,9 @@ pub fn MediaViewer(
     #[prop(into)] prefetch_targets: Signal<Vec<MemorySummary>>,
     /// 画布内位置(1 起):直接打开(URL 直链)不在画布内时不传、不显示计数。
     #[prop(into)] position: Signal<Option<ViewerPosition>>,
-    /// 画布正在追加下一页:位置计数旁提示「正在加载更多回忆」。
+    /// 当前位置等待续页时，在计数旁提示进度或提供重试。
     #[prop(into)] is_loading_more: Signal<bool>,
+    #[prop(into)] on_retry_more: Signal<Option<Callback<()>>>,
 ) -> impl IntoView {
     let viewer_ref = NodeRef::<leptos::html::Div>::new();
     let stage_ref = NodeRef::<leptos::html::Div>::new();
@@ -1648,14 +1650,34 @@ pub fn MediaViewer(
                         }
                     })
             }}
-            // 末尾自动续载提示:元信息上方浮层,画布追加期间可被读屏感知
+            // 末尾续载反馈留在查看器内，重试时保留当前媒体和浏览位置。
             {move || {
-                (is_loading_more.get() && position.get().is_some()).then(|| {
-                    view! {
+                position.get()?;
+                if is_loading_more.get() {
+                    return Some(view! {
                         <div aria-live="polite" class="viewer-load-pill" role="status">
                             {copy::LOADING_MORE_LIBRARY}
                         </div>
-                    }
+                    }.into_any());
+                }
+                on_retry_more.get().map(|retry| {
+                    view! {
+                        <div class="viewer-load-pill flex flex-wrap items-center gap-2">
+                            <span role="status">{copy::LOAD_MORE_FAILED}</span>
+                            <Button
+                                disabled={false}
+                                on_click={Callback::new(move |_: web_sys::MouseEvent| {
+                                    if let Some(viewer) = viewer_ref.get_untracked() {
+                                        let _ = viewer.focus();
+                                    }
+                                    retry.run(());
+                                })}
+                                variant={ButtonVariant::Secondary}
+                            >
+                                {copy::LOAD_FAILED_ACTION}
+                            </Button>
+                        </div>
+                    }.into_any()
                 })
             }}
             // 复制链接反馈:底部居中胶囊,短暂显示后自动消失
