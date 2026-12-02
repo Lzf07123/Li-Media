@@ -1,6 +1,7 @@
 // MemoryCard(逐语义对齐 components/MemoryCard.tsx):IntersectionObserver
 // 240px 预载带 + 滚出滞回带挂起 + 队列加载缩略图 + 自动退避重试 + 交错入场。
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use leptos::prelude::*;
@@ -16,18 +17,129 @@ use crate::lib::image_load_queue::{
 };
 use crate::lib::media_state::{
     is_failure_media_state, reduce_media_lifecycle, MediaLifecycleAction,
-    MediaLifecycleActionType, MediaLifecycleMap, MediaScope,
+    MediaLifecycleActionType, MediaLifecycleMap, MediaLifecycleState, MediaScope,
 };
 
 const AUTO_RETRY_LIMIT: u32 = 3;
 const AUTO_RETRY_DELAYS_MS: [i32; 3] = [1000, 2000, 4000];
-// 滚出视口超过该距离后挂起排队中的缩略图任务,释放队列槽位给当前
-// 可见的卡片;滞后于 240px 预载带,避免在边界上反复取消/重启。
-const SUSPEND_MARGIN_PX: f64 = 900.0;
-// 画布可见性以 240px 预热就绪为门槛。
-const PRELOAD_BAND_PX: f64 = 240.0;
 // 卡片固定取 240px 派生图:预热即所得,公开画布零按需生成。
 const CARD_THUMBNAIL_SIZE: &str = "240";
+
+#[derive(Clone, Copy)]
+struct CardVisibility {
+    started: RwSignal<bool>,
+    in_view: RwSignal<bool>,
+    suspended: RwSignal<bool>,
+}
+
+type CardTargets = Rc<RefCell<HashMap<String, (web_sys::Element, CardVisibility)>>>;
+type ObserverCallback = Closure<dyn Fn(Vec<web_sys::IntersectionObserverEntry>)>;
+
+struct CardObserver {
+    observer: web_sys::IntersectionObserver,
+    _callback: ObserverCallback,
+}
+
+impl CardObserver {
+    fn new(
+        targets: CardTargets,
+        margin: &str,
+        update: fn(CardVisibility, bool),
+    ) -> Option<Self> {
+        let callback: ObserverCallback =
+            Closure::new(move |entries: Vec<web_sys::IntersectionObserverEntry>| {
+                for entry in entries {
+                    let target = entry.target();
+                    let Some(id) = target.get_attribute("data-memory-id") else {
+                        continue;
+                    };
+                    let visibility = targets
+                        .borrow()
+                        .get(&id)
+                        .filter(|(element, _)| element == &target)
+                        .map(|(_, visibility)| *visibility);
+                    if let Some(visibility) = visibility {
+                        update(visibility, entry.is_intersecting());
+                    }
+                }
+            });
+        let options = web_sys::IntersectionObserverInit::new();
+        options.set_root_margin(margin);
+        let observer = web_sys::IntersectionObserver::new_with_options(
+            callback.as_ref().unchecked_ref(),
+            &options,
+        )
+        .ok()?;
+        Some(Self {
+            observer,
+            _callback: callback,
+        })
+    }
+}
+
+impl Drop for CardObserver {
+    fn drop(&mut self) {
+        self.observer.disconnect();
+        self.observer.take_records();
+    }
+}
+
+pub struct CanvasCardObservers {
+    targets: CardTargets,
+    prefetch: Option<CardObserver>,
+    suspend: Option<CardObserver>,
+}
+
+impl CanvasCardObservers {
+    pub fn new() -> Self {
+        let targets = CardTargets::default();
+        let prefetch = CardObserver::new(targets.clone(), "240px 0px", |signals, is_near| {
+            if signals.in_view.get_untracked() != is_near {
+                signals.in_view.set(is_near);
+            }
+            if is_near && !signals.started.get_untracked() {
+                signals.started.set(true);
+            }
+        });
+        // 预取和挂起之间留出滞回带,避免在同一边缘反复取消及入队。
+        let suspend = CardObserver::new(targets.clone(), "900px 0px", |signals, is_near| {
+            let suspended = !is_near;
+            if signals.suspended.get_untracked() != suspended {
+                signals.suspended.set(suspended);
+            }
+        });
+        Self {
+            targets,
+            prefetch,
+            suspend,
+        }
+    }
+
+    fn register(&self, id: String, card: web_sys::Element, visibility: CardVisibility) {
+        self.targets.borrow_mut().insert(id.clone(), (card.clone(), visibility));
+        if self.prefetch.is_none() {
+            visibility.started.set(true);
+            visibility.in_view.set(true);
+        }
+        let observers = [&self.prefetch, &self.suspend].map(|observer| {
+            observer.as_ref().map(|observer| {
+                observer.observer.observe(&card);
+                observer.observer.clone()
+            })
+        });
+        let cleanup = send_wrapper::SendWrapper::new((self.targets.clone(), card, observers));
+        on_cleanup(move || {
+            let (targets, card, observers) = &*cleanup;
+            for observer in observers.iter().flatten() {
+                observer.unobserve(card);
+            }
+            let mut targets = targets.borrow_mut();
+            if targets.get(&id).is_some_and(|(element, _)| element == card) {
+                targets.remove(&id);
+            }
+        });
+    }
+}
 
 /// preview 通道的状态派发(useReducer 对应物)。
 fn dispatch_preview(map: &RwSignal<MediaLifecycleMap>, kind: MediaLifecycleActionType) {
@@ -43,6 +155,7 @@ fn dispatch_preview(map: &RwSignal<MediaLifecycleMap>, kind: MediaLifecycleActio
 #[component]
 pub fn MemoryCard(
     memory: MemorySummary,
+    visibility_observers: StoredValue<CanvasCardObservers, LocalStorage>,
     on_open: Callback<String>,
     #[prop(into)] on_prefetch: Option<Callback<()>>,
     #[prop(default = false)] priority: bool,
@@ -61,9 +174,9 @@ pub fn MemoryCard(
     let is_in_view = RwSignal::new(priority);
     let load_suspended = RwSignal::new(false);
     let retry_attempt = RwSignal::new(0u32);
-    let visibility_tick = RwSignal::new(0u64);
-
     let card_ref = NodeRef::<leptos::html::Div>::new();
+    let observed_id = memory.id.clone();
+    let card_id = observed_id.clone();
 
     let thumbnail_url = memory
         .thumbnail_url
@@ -94,111 +207,19 @@ pub fn MemoryCard(
         }
     };
 
-    // IntersectionObserver:进入 240px 预载带才允许加载(不可用时直接可见)。
     Effect::new(move || {
-        let is_intersecting_signal = is_intersecting;
-        let callback: Closure<dyn Fn(Vec<web_sys::IntersectionObserverEntry>, web_sys::IntersectionObserver)> =
-            Closure::new(
-                move |entries: Vec<web_sys::IntersectionObserverEntry>,
-                      observer: web_sys::IntersectionObserver| {
-                let in_view = entries.iter().any(|entry| entry.is_intersecting());
-                if in_view {
-                    is_intersecting_signal.set(true);
-                    observer.disconnect();
-                }
-                },
-            );
-        let mut options = web_sys::IntersectionObserverInit::new();
-        options.root_margin("240px 0px");
-        options.threshold(&wasm_bindgen::JsValue::from_f64(0.01));
-        match web_sys::IntersectionObserver::new_with_options(
-            callback.as_ref().unchecked_ref(),
-            &options,
-        ) {
-            Ok(observer) => {
-                if let Some(card) = card_ref.get() {
-                    observer.observe(card.unchecked_ref::<web_sys::Element>());
-                }
-                // 回调闭包随 observer 常驻(页面生命周期级别)。
-                std::mem::forget(callback);
-                let observer = send_wrapper::SendWrapper::new(observer);
-                on_cleanup(move || observer.disconnect());
-            }
-            Err(_) => {
-                // 对齐 typeof IntersectionObserver === "undefined" 的降级。
-                is_intersecting.set(true);
-                std::mem::forget(callback);
-            }
-        }
-    });
-
-    // 滚动/缩放监听:rAF 节流(reactivity 批处理等效)经 visibility_tick
-    // 驱动下方 effect 重新求值可见性(对齐 scheduleVisibility)。
-    Effect::new(move || {
-        let tick = visibility_tick;
-        tick.update(|value| *value += 1);
-        let schedule: Closure<dyn Fn()> = Closure::new(move || {
-            tick.update(|value| *value += 1);
-        });
-        let schedule_ref = schedule.as_ref().unchecked_ref();
-        if let Some(window) = web_sys::window() {
-            let scroll_options = {
-                let mut options = web_sys::AddEventListenerOptions::new();
-                options.passive(true);
-                options
-            };
-            let _ = window.add_event_listener_with_callback_and_add_event_listener_options(
-                "scroll",
-                schedule_ref,
-                &scroll_options,
-            );
-            let _ = window.add_event_listener_with_callback("resize", schedule_ref);
-        }
-        let schedule = send_wrapper::SendWrapper::new(schedule);
-        on_cleanup(move || {
-            if let Some(window) = web_sys::window() {
-                let _ = window.remove_event_listener_with_callback(
-                    "scroll",
-                    schedule.as_ref().unchecked_ref(),
+        if let Some(card) = card_ref.get() {
+            visibility_observers.with_value(|observers| {
+                observers.register(
+                    observed_id.clone(),
+                    card.unchecked_into(),
+                    CardVisibility {
+                        started: is_intersecting,
+                        in_view: is_in_view,
+                        suspended: load_suspended,
+                    },
                 );
-                let _ = window.remove_event_listener_with_callback(
-                    "resize",
-                    schedule.as_ref().unchecked_ref(),
-                );
-            }
-        });
-    });
-
-    // 可见性 / 挂起带求值:updateVisibility。
-    Effect::new(move || {
-        let _ = visibility_tick.get();
-        let Some(window) = web_sys::window() else {
-            return;
-        };
-        let Some(card) = card_ref.get() else {
-            return;
-        };
-        let inner_height = window
-            .inner_height()
-            .ok()
-            .and_then(|value| value.as_f64())
-            .unwrap_or(0.0);
-        let rect = card
-            .unchecked_ref::<web_sys::Element>()
-            .get_bounding_client_rect();
-        let top = rect.top();
-        let bottom = rect.bottom();
-        // 仅在值变化时写入:Leptos 的 set 无相等性短路,无条件 set 会让
-        // 队列加载 effect 每次滚动帧都 abort+重新入队(React setState
-        // 对相同值 bail-out 的对应语义)。
-        let next_in_view = bottom > -PRELOAD_BAND_PX && top < inner_height + PRELOAD_BAND_PX;
-        if is_in_view.get_untracked() != next_in_view {
-            is_in_view.set(next_in_view);
-        }
-        let next_suspended =
-            bottom < -SUSPEND_MARGIN_PX || top > inner_height + SUSPEND_MARGIN_PX;
-        if load_suspended.get_untracked() != next_suspended {
-            load_suspended.set(next_suspended);
+            });
         }
     });
 
@@ -226,6 +247,10 @@ pub fn MemoryCard(
         if !intersecting {
             queued_thumbnail_url.set(None);
             media_state.set(MediaLifecycleMap::new());
+            return;
+        }
+
+        if media_state.get_untracked().preview == MediaLifecycleState::Ready {
             return;
         }
 
@@ -391,6 +416,7 @@ pub fn MemoryCard(
         <div
             class="post-card relative block w-full overflow-hidden"
             class:canvas-card-enter=animate_enter
+            data-memory-id={card_id}
             data-preview-state={move || media_state.get().preview.as_str()}
             on:focus=move |_: web_sys::FocusEvent| prefetch_callback()
             on:pointerenter=move |_: web_sys::PointerEvent| prefetch_callback()

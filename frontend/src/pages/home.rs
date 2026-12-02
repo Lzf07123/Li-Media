@@ -17,7 +17,7 @@ use crate::api::types::{MemorySummary, PublicPreheatStatusResponse};
 use crate::brand::{copy, Brand};
 use crate::components::hero_feature::HeroFeature;
 use crate::components::media_viewer::{MediaViewer, ViewerPosition};
-use crate::components::memory_card::MemoryCard;
+use crate::components::memory_card::{CanvasCardObservers, MemoryCard};
 use crate::components::space::space_gallery::SpaceGallery;
 use crate::components::ui::blur_text::{BlurText, BlurTextTag};
 use crate::components::ui::button::{Button, ButtonVariant};
@@ -1915,6 +1915,7 @@ pub fn HomePage() -> impl IntoView {
                             .into_any();
                         }
 
+                        let visibility_observers = StoredValue::new_local(CanvasCardObservers::new());
                         view! {
                             <section
                                 aria-label={copy::LIBRARY_TITLE}
@@ -1956,6 +1957,7 @@ pub fn HomePage() -> impl IntoView {
                                                                                 on_open={on_open_viewer}
                                                                                 on_prefetch={Some(on_prefetch_stub)}
                                                                                 priority={priority}
+                                                                                visibility_observers={visibility_observers}
                                                                             />
                                                                         }
                                                                     }}
