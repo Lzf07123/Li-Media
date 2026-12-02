@@ -208,6 +208,28 @@ func TestListPublicRandomSeedStable(t *testing.T) {
 		t.Fatalf("筛选后的空页计数有误: %+v", filtered)
 	}
 
+	opts.Page, opts.PageSize, opts.Kind, opts.Keyword = 1, 24, "", ""
+	for _, change := range []struct {
+		sql          string
+		total, photo int
+	}{
+		{`UPDATE memories SET status = 'draft' WHERE id = '00000000-0000-4000-8000-000000000001'`, 2, 1},
+		{`UPDATE memory_derivative_caches SET status = 'failed' WHERE id = '20000000-0000-4000-8000-000000000002'`, 1, 1},
+		{`UPDATE memories SET status = 'published' WHERE id = '00000000-0000-4000-8000-000000000001'`, 2, 2},
+		{`UPDATE memory_derivative_caches SET status = 'ready' WHERE id = '20000000-0000-4000-8000-000000000002'`, 3, 2},
+	} {
+		if _, err := pool.Exec(ctx, change.sql); err != nil {
+			t.Fatal(err)
+		}
+		list, err := q.ListPublic(ctx, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(list.Items) != change.total || list.Total != change.total || list.PhotoCount != change.photo {
+			t.Fatalf("变更后随机列表使用了旧候选: %+v", list)
+		}
+	}
+
 	q.DerivativeVersion = "not-ready"
 	opts.Page, opts.Kind, opts.Keyword = 1, "", ""
 	empty, err := q.ListPublic(ctx, opts)

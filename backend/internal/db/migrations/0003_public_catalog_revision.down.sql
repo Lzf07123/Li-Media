@@ -1,0 +1,10 @@
+DROP TRIGGER public_catalog_derivatives_truncated ON public.memory_derivative_caches;
+DROP TRIGGER public_catalog_files_truncated ON public.memory_files;
+DROP TRIGGER public_catalog_memories_truncated ON public.memories;
+DROP TRIGGER public_catalog_derivatives_changed ON public.memory_derivative_caches;
+DROP TRIGGER public_catalog_derivatives_removed ON public.memory_derivative_caches;
+DROP TRIGGER public_catalog_derivatives_added ON public.memory_derivative_caches;
+DROP TRIGGER public_catalog_files_changed ON public.memory_files;
+DROP TRIGGER public_catalog_memories_changed ON public.memories;
+DROP FUNCTION public.update_public_catalog_revision();
+DROP TABLE public.public_catalog_revision;

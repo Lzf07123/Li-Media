@@ -23,6 +23,7 @@ const HomePreheatSize = 240
 type MemoryQuery struct {
 	Pool              *pgxpool.Pool
 	DerivativeVersion string // settings.media_derivative_version
+	randomOrders      randomOrderCache
 }
 
 // ListOptions 列表查询参数。
@@ -171,32 +172,52 @@ func (q *MemoryQuery) orderedPage(ctx context.Context, where string, args []any,
 // 标准库复现),契约要求的是「同 seed 稳定 + 跨实现同集合」,顺序差异
 // 在契约对比时按集合比较。
 func (q *MemoryQuery) randomPage(ctx context.Context, where string, args []any, opts ListOptions) ([]*models.Memory, int, int, error) {
-	candidateArgs := append(args, models.MemoryKindPhoto)
-	rows, err := q.Pool.Query(ctx,
-		`SELECT m.id, m.kind = $`+itoa(len(candidateArgs))+` FROM memories m WHERE `+where+` ORDER BY m.id`,
-		candidateArgs...)
-	if err != nil {
-		return nil, 0, 0, fmt.Errorf("查询随机候选失败: %w", err)
+	key := randomOrderKey{
+		seed: opts.Seed, kind: opts.Kind, keyword: opts.Keyword,
+		derivativeVersion: q.DerivativeVersion, requireHomeDerivative: opts.RequireHomeDerivative,
 	}
-	ids, photoCount, err := collectRandomCandidates(rows)
-	if err != nil {
-		return nil, 0, 0, err
+	var order randomOrder
+	var hit bool
+	if opts.Seed != "" {
+		err := q.Pool.QueryRow(ctx, "SELECT revision FROM public_catalog_revision WHERE singleton").Scan(&key.revision)
+		if err != nil {
+			return nil, 0, 0, fmt.Errorf("查询公开目录版本失败: %w", err)
+		}
+		order, hit = q.randomOrders.get(key)
 	}
-	total := len(ids)
+	if !hit {
+		candidateArgs := append(args, models.MemoryKindPhoto)
+		rows, err := q.Pool.Query(ctx,
+			`SELECT m.id, m.kind = $`+itoa(len(candidateArgs))+` FROM memories m WHERE `+where+` ORDER BY m.id`,
+			candidateArgs...)
+		if err != nil {
+			return nil, 0, 0, fmt.Errorf("查询随机候选失败: %w", err)
+		}
+		order.ids, order.photoCount, err = collectRandomCandidates(rows)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+	}
+	total, photoCount := len(order.ids), order.photoCount
 	// 先判断页是否在范围内，避免超大的页码在计算 offset 时溢出。
 	if total == 0 || opts.PageSize == 0 || opts.Page-1 > (total-1)/opts.PageSize {
 		return []*models.Memory{}, total, photoCount, nil
 	}
 
-	seed := opts.Seed
-	if seed == "" {
-		seed = uuid.NewString()
+	if !hit {
+		seed := opts.Seed
+		if seed == "" {
+			seed = uuid.NewString()
+		}
+		shuffleIDs(order.ids, seed)
+		if opts.Seed != "" {
+			q.randomOrders.put(key, order.ids, photoCount)
+		}
 	}
-	shuffleIDs(ids, seed)
 
 	start := (opts.Page - 1) * opts.PageSize
 	end := start + min(opts.PageSize, total-start)
-	pageIDs := ids[start:end]
+	pageIDs := order.ids[start:end]
 
 	pageArgs := append(append([]any{}, args...), pageIDs)
 	pageSet := "$" + itoa(len(pageArgs))
