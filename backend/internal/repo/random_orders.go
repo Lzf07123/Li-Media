@@ -44,11 +44,11 @@ func (c *randomOrderCache) get(key randomOrderKey) (randomOrder, bool) {
 	return order, ok
 }
 
-func (c *randomOrderCache) put(key randomOrderKey, ids []uuid.UUID, photoCount int) {
+func (c *randomOrderCache) put(key randomOrderKey, ids []uuid.UUID, photoCount int) bool {
 	// 计算切片实际占用的容量和键值开销,避免大图库或大量种子挤占进程内存。
 	size := cap(ids)*len(uuid.UUID{}) + 256 + len(key.seed) + len(key.kind) + len(key.keyword) + len(key.derivativeVersion)
 	if size > randomOrderMaxBytes {
-		return
+		return false
 	}
 
 	now := time.Now()
@@ -76,4 +76,5 @@ func (c *randomOrderCache) put(key randomOrderKey, ids []uuid.UUID, photoCount i
 	}
 	c.orders[key] = randomOrder{ids: ids, photoCount: photoCount, expires: now.Add(randomOrderTTL), bytes: size}
 	c.bytes += size
+	return true
 }

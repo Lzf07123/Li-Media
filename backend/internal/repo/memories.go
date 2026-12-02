@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"hash/fnv"
 	"math/rand"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -24,6 +26,12 @@ type MemoryQuery struct {
 	Pool              *pgxpool.Pool
 	DerivativeVersion string // settings.media_derivative_version
 	randomOrders      randomOrderCache
+	publicCounts      atomic.Pointer[publicCountSnapshot]
+}
+
+type publicCountSnapshot struct {
+	revision     int64
+	total, photo int
 }
 
 // ListOptions 列表查询参数。
@@ -92,9 +100,17 @@ func (q *MemoryQuery) ListPublic(ctx context.Context, opts ListOptions) (*ListRe
 	var memories []*models.Memory
 	var total, photoCount int
 	var err error
+	needsPublicCounts := opts.RequireHomeDerivative || opts.Kind != "" || opts.Keyword != ""
+	var revision int64
+	if opts.Sort == "random" || needsPublicCounts {
+		revision, err = q.catalogRevision(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
 	switch opts.Sort {
 	case "random":
-		memories, total, photoCount, err = q.randomPage(ctx, where, b.args, opts)
+		memories, total, photoCount, err = q.randomPage(ctx, where, b.args, opts, revision)
 	default:
 		total, photoCount, err = q.countPublicKinds(ctx, where, b.args)
 		if err != nil {
@@ -108,8 +124,8 @@ func (q *MemoryQuery) ListPublic(ctx context.Context, opts ListOptions) (*ListRe
 
 	// 全站计数不受首页派生门槛和筛选条件影响。
 	publicTotal, publicPhoto := total, photoCount
-	if opts.RequireHomeDerivative || opts.Kind != "" || opts.Keyword != "" {
-		publicTotal, publicPhoto, err = q.PublicCounts(ctx)
+	if needsPublicCounts {
+		publicTotal, publicPhoto, err = q.publicCountsAtRevision(ctx, revision)
 		if err != nil {
 			return nil, err
 		}
@@ -171,21 +187,24 @@ func (q *MemoryQuery) orderedPage(ctx context.Context, where string, args []any,
 // 注:洗牌序列不与 Python Mersenne Twister 逐位一致(MT19937 无法在 Go
 // 标准库复现),契约要求的是「同 seed 稳定 + 跨实现同集合」,顺序差异
 // 在契约对比时按集合比较。
-func (q *MemoryQuery) randomPage(ctx context.Context, where string, args []any, opts ListOptions) ([]*models.Memory, int, int, error) {
+func (q *MemoryQuery) randomPage(ctx context.Context, where string, args []any, opts ListOptions, revision int64) ([]*models.Memory, int, int, error) {
 	key := randomOrderKey{
 		seed: opts.Seed, kind: opts.Kind, keyword: opts.Keyword,
-		derivativeVersion: q.DerivativeVersion, requireHomeDerivative: opts.RequireHomeDerivative,
+		derivativeVersion: q.DerivativeVersion, requireHomeDerivative: opts.RequireHomeDerivative, revision: revision,
 	}
+	// 空 seed 的键存放未洗牌候选，供同一筛选条件的新访问复用。
+	candidateKey := key
+	candidateKey.seed = ""
 	var order randomOrder
-	var hit bool
+	var cachedOrder bool
 	if opts.Seed != "" {
-		err := q.Pool.QueryRow(ctx, "SELECT revision FROM public_catalog_revision WHERE singleton").Scan(&key.revision)
-		if err != nil {
-			return nil, 0, 0, fmt.Errorf("查询公开目录版本失败: %w", err)
-		}
-		order, hit = q.randomOrders.get(key)
+		order, cachedOrder = q.randomOrders.get(key)
 	}
-	if !hit {
+	var sharedCandidates bool
+	if !cachedOrder {
+		order, sharedCandidates = q.randomOrders.get(candidateKey)
+	}
+	if !cachedOrder && !sharedCandidates {
 		candidateArgs := append(args, models.MemoryKindPhoto)
 		rows, err := q.Pool.Query(ctx,
 			`SELECT m.id, m.kind = $`+itoa(len(candidateArgs))+` FROM memories m WHERE `+where+` ORDER BY m.id`,
@@ -197,6 +216,7 @@ func (q *MemoryQuery) randomPage(ctx context.Context, where string, args []any, 
 		if err != nil {
 			return nil, 0, 0, err
 		}
+		sharedCandidates = q.randomOrders.put(candidateKey, order.ids, order.photoCount)
 	}
 	total, photoCount := len(order.ids), order.photoCount
 	// 先判断页是否在范围内，避免超大的页码在计算 offset 时溢出。
@@ -204,10 +224,13 @@ func (q *MemoryQuery) randomPage(ctx context.Context, where string, args []any, 
 		return []*models.Memory{}, total, photoCount, nil
 	}
 
-	if !hit {
+	if !cachedOrder {
 		seed := opts.Seed
 		if seed == "" {
 			seed = uuid.NewString()
+		}
+		if sharedCandidates {
+			order.ids = slices.Clone(order.ids)
 		}
 		shuffleIDs(order.ids, seed)
 		if opts.Seed != "" {
@@ -293,6 +316,26 @@ func (q *MemoryQuery) ListRecommend(ctx context.Context, kind string, limit int)
 
 // PublicCounts 全站公开计数(public-counts 口径,无 home 门槛)。
 func (q *MemoryQuery) PublicCounts(ctx context.Context) (total, photo int, err error) {
+	revision, err := q.catalogRevision(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	return q.publicCountsAtRevision(ctx, revision)
+}
+
+func (q *MemoryQuery) catalogRevision(ctx context.Context) (int64, error) {
+	var revision int64
+	err := q.Pool.QueryRow(ctx, "SELECT revision FROM public_catalog_revision WHERE singleton").Scan(&revision)
+	if err != nil {
+		return 0, fmt.Errorf("查询公开目录版本失败: %w", err)
+	}
+	return revision, nil
+}
+
+func (q *MemoryQuery) publicCountsAtRevision(ctx context.Context, revision int64) (total, photo int, err error) {
+	if counts := q.publicCounts.Load(); counts != nil && counts.revision == revision {
+		return counts.total, counts.photo, nil
+	}
 	b := &sqlBuilder{version: q.DerivativeVersion}
 	where := publicWhere(b, ListOptions{})
 
@@ -300,6 +343,7 @@ func (q *MemoryQuery) PublicCounts(ctx context.Context) (total, photo int, err e
 	if err != nil {
 		return 0, 0, fmt.Errorf("统计公开计数失败: %w", err)
 	}
+	q.publicCounts.Store(&publicCountSnapshot{revision: revision, total: total, photo: photo})
 	return total, photo, nil
 }
 
