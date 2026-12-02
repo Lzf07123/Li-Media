@@ -2,7 +2,7 @@
 // ?viewer/?view=space 的读写)、无限分段加载(IntersectionObserver)、
 // 分页加载队列、骨架屏、hero 首屏捕获、预热轮询、空间画廊。
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -43,6 +43,13 @@ const AUTO_REFRESH_MAX_SCROLL_Y: f64 = 120.0;
 const HERO_FIT_MIN_VISIBLE: f64 = 0.6;
 // 瀑布屏列数上限(与 CSS 断点口径一致)。
 const MAX_CANVAS_COLUMNS: usize = 6;
+
+#[derive(Clone, PartialEq)]
+struct CanvasCard {
+    memory: MemorySummary,
+    enter_index: u32,
+    priority: bool,
+}
 
 thread_local! {
     /// 仅从画布进入 viewer 时记录原位;翻页(replace)不覆盖滚动原点。
@@ -868,38 +875,26 @@ pub fn HomePage() -> impl IntoView {
     // 列信号用手动守卫的 RwSignal:无限加载 set memories(内容相同)时,
     // Memo 仍会传播通知,For 会重排并重建卡片 DOM(图片请求翻倍)。
     // 仅在分配结果真实变化时写入(React useMemo + 相同引用 bail-out 语义)。
-    let canvas_columns: [RwSignal<Vec<MemorySummary>>; MAX_CANVAS_COLUMNS] =
+    let canvas_columns: [RwSignal<Vec<CanvasCard>>; MAX_CANVAS_COLUMNS] =
         std::array::from_fn(|_| RwSignal::new(Vec::new()));
     Effect::new(move |_| {
         let count = column_count.get();
-        let list = canvas_memories.get();
-        let columns = distribute_masonry_columns(&list, count, canvas_ratio);
-        for (signal, column) in canvas_columns.iter().zip(columns.into_iter()) {
-            if signal.get_untracked() != column {
-                signal.set(column);
+        let columns = canvas_memories
+            .with(|list| distribute_masonry_columns(list, count, canvas_ratio));
+        for (column_index, (signal, column)) in canvas_columns.iter().zip(columns).enumerate() {
+            let cards: Vec<_> = column
+                .into_iter()
+                .enumerate()
+                .map(|(row, memory)| CanvasCard {
+                    memory,
+                    enter_index: (row * count + column_index) as u32,
+                    priority: row == 0,
+                })
+                .collect();
+            if signal.with_untracked(|current| current != &cards) {
+                signal.set(cards);
             }
         }
-    });
-    let first_row_ids = Memo::new(move |_| {
-        let count = column_count.get();
-        let list = canvas_memories.get();
-        let columns = distribute_masonry_columns(&list, count, canvas_ratio);
-        columns
-            .iter()
-            .filter_map(|column| column.first().map(|memory| memory.id.clone()))
-            .collect::<HashSet<String>>()
-    });
-    let enter_index_map = Memo::new(move |_| {
-        let count = column_count.get();
-        let list = canvas_memories.get();
-        let columns = distribute_masonry_columns(&list, count, canvas_ratio);
-        let mut map: HashMap<String, u32> = HashMap::new();
-        for (column_index, column) in columns.iter().enumerate() {
-            for (item_index, memory) in column.iter().enumerate() {
-                map.insert(memory.id.clone(), (item_index * count + column_index) as u32);
-            }
-        }
-        map
     });
 
     // 列数跟随断点(对齐 useCanvasColumnCount)。
@@ -1939,32 +1934,22 @@ pub fn HomePage() -> impl IntoView {
                                                         view! {
                                                             <div class="canvas-column">
                                                                 <For
-                                                                    children={move |memory: MemorySummary| {
-                                                                        let enter_index = enter_index_map
-                                                                            .get_untracked()
-                                                                            .get(&memory.id)
-                                                                            .copied()
-                                                                            .unwrap_or(0);
-                                                                        let priority = first_row_ids
-                                                                            .get_untracked()
-                                                                            .contains(&memory.id);
+                                                                    children={move |card: CanvasCard| {
                                                                         view! {
                                                                             <MemoryCard
                                                                                 animate_enter={allow_enter_animation
                                                                                     .get_untracked()}
-                                                                                enter_index={enter_index}
-                                                                                memory={memory}
+                                                                                enter_index={card.enter_index}
+                                                                                memory={card.memory}
                                                                                 on_open={on_open_viewer}
                                                                                 on_prefetch={Some(on_prefetch_stub)}
-                                                                                priority={priority}
+                                                                                priority={card.priority}
                                                                                 visibility_observers={visibility_observers}
                                                                             />
                                                                         }
                                                                     }}
                                                                     each={move || column_signal.get()}
-                                                                    key={|memory: &MemorySummary| memory
-                                                                        .id
-                                                                        .clone()}
+                                                                    key={|card: &CanvasCard| card.memory.id.clone()}
                                                                 />
                                                             </div>
                                                         }
