@@ -196,9 +196,9 @@ func classifyRemoteError(err error) models.DerivativeFailureKind {
 // ---- 临时目录容量:字节用 3s TTL 缓存共享扫描,文件数实时 ----
 
 var (
-	usedBytesCacheMu    sync.Mutex
-	usedBytesCache      = make(map[string]cacheUsedBytes)
-	usedBytesCacheTTL   = 3 * time.Second
+	usedBytesCacheMu  sync.Mutex
+	usedBytesCache    = make(map[string]cacheUsedBytes)
+	usedBytesCacheTTL = 3 * time.Second
 )
 
 type cacheUsedBytes struct {
@@ -252,7 +252,7 @@ func temporaryDirectoryHasCapacity(settings *config.Settings, temporaryDir strin
 }
 
 // CleanupStaleRemoteTemporaryFiles 启动前清理被杀死 worker 留下的孤儿临时文件。
-// tmp 目录只存临时文件(下载源、兼容探测采样),因此不按后缀过滤:
+// tmp 目录文件为下载源或兼容探测采样，预热派生另存任务专属子目录。
 // 旧探测的 .media 与旧下载的 .source.tmp 都会占用文件数上限。
 func CleanupStaleRemoteTemporaryFiles(mediaRoot string) int {
 	temporaryDir := filepath.Join(mediaRoot, "tmp")
@@ -262,11 +262,14 @@ func CleanupStaleRemoteTemporaryFiles(mediaRoot string) int {
 	removed := 0
 	entries, _ := os.ReadDir(temporaryDir)
 	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
 		path := filepath.Join(temporaryDir, entry.Name())
 		if IsTemporaryPathActive(absPath(path)) {
+			continue
+		}
+		if entry.IsDir() {
+			if strings.HasPrefix(entry.Name(), preheatStagingPrefix) && os.RemoveAll(path) == nil {
+				removed++
+			}
 			continue
 		}
 		if err := os.Remove(path); err == nil {

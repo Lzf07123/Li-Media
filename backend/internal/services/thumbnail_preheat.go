@@ -58,7 +58,7 @@ type PublicPreheatStatus struct {
 // PreheatCandidateResult 单候选处理结果(对齐 PreheatCandidateResult;
 // FailureKind 空串等价 Python None)。
 type PreheatCandidateResult struct {
-	Outcomes             map[int]string
+	Outcomes              map[int]string
 	SourceBytesDownloaded int
 	DerivativeDurationMS  int
 	FailureKind           string
@@ -1293,8 +1293,7 @@ func (h *preheatWorkerClient) reset() {
 	h.client = nil
 }
 
-// processPairSizes 对齐 _process_pair_sizes:对账已产出尺寸 → 必要时
-// 下载远端源 → 批量派生缺失尺寸 → 回写缓存行与文件状态。全程单事务。
+// processPairSizes 下载与派生在数据库连接池之外完成，短事务只负责校验和发布。
 func processPairSizes(
 	ctx context.Context,
 	pool *pgxpool.Pool,
@@ -1302,305 +1301,232 @@ func processPairSizes(
 	derivatives *DerivativeTasks,
 	memoryID, memoryFileID uuid.UUID,
 	sizes []int,
-	cancelCtx context.Context,
 	clientProvider func() (*BaiduPanClient, error),
 ) (*PreheatCandidateResult, error) {
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("开启候选事务失败: %w", err)
-	}
-	committed := false
-	defer func() {
-		if !committed {
-			_ = tx.Rollback(ctx)
-		}
-	}()
-
-	memory, err := loadMemoryByID(ctx, tx, memoryID)
+	memory, err := loadMemoryByID(ctx, pool, memoryID)
 	if err != nil {
 		return nil, err
 	}
-	file, err := loadMemoryFileByID(ctx, tx, memoryFileID)
+	file, err := loadMemoryFileByID(ctx, pool, memoryFileID)
 	if err != nil {
 		return nil, err
 	}
-	if memory == nil || file == nil || file.RemoteID == nil || *file.RemoteID == "" {
-		return &PreheatCandidateResult{
-			Outcomes:    allFailedOutcomes(sizes),
-			FailureKind: "unknown",
-		}, nil
-	}
-	if cancelCtx != nil && cancelCtx.Err() != nil {
-		return &PreheatCandidateResult{
-			Outcomes:    allCancelledOutcomes(sizes),
-			FailureKind: string(models.DerivativeFailureCancelled),
-		}, nil
+	if memory == nil || memory.Status != models.MemoryStatusPublished || file == nil ||
+		file.MemoryID == nil || *file.MemoryID != memoryID ||
+		file.RemoteState != models.RemoteFileStateReady || file.RemoteID == nil || *file.RemoteID == "" {
+		return &PreheatCandidateResult{Outcomes: allSkippedOutcomes(sizes)}, nil
 	}
 
 	mediaRoot, err := filepath.Abs(settings.MediaRoot)
 	if err != nil {
 		return nil, fmt.Errorf("解析 media_root 失败: %w", err)
 	}
-	outcomes := make(map[int]string, len(sizes))
-	failureKind := ""
-	sourceBytesDownloaded := 0
-	derivativeDurationMS := 0
-	memoryThumbnailChanged := false
+	result := &PreheatCandidateResult{Outcomes: make(map[int]string, len(sizes))}
+	var missingSizes []int
+	for _, size := range sizes {
+		if !fileExists(DerivativeCachePath(mediaRoot, memoryID, size, settings.MediaDerivativeVersion)) {
+			missingSizes = append(missingSizes, size)
+		}
+	}
 
-	// 本地源文件先解析一次:对账行回填真实 source_bytes,避免 0 失真。
+	var sourceBytes int
 	sourcePath := ResolveMediaPath(mediaRoot, file.SourcePath)
 	if sourcePath != nil {
-		info, statErr := os.Stat(*sourcePath)
-		if statErr != nil || !info.Mode().IsRegular() {
+		if info, err := os.Stat(*sourcePath); err == nil && info.Mode().IsRegular() {
+			sourceBytes = int(info.Size())
+		} else {
 			sourcePath = nil
 		}
 	}
-	localSourceBytes := 0
-	if sourcePath != nil {
-		if info, statErr := os.Stat(*sourcePath); statErr == nil {
-			localSourceBytes = int(info.Size())
-		}
-	}
-
-	// Reconcile files already produced by an earlier run before touching
-	// Baidu: 旧 worker 可能已写盘但在记录状态前被杀。
-	for _, maxSize := range sizes {
-		targetPath := DerivativeCachePath(mediaRoot, memory.ID, maxSize, settings.MediaDerivativeVersion)
-		if !fileExists(targetPath) {
-			continue
-		}
-		if err := setDerivativeCacheState(ctx, tx, settings, memoryFileID, maxSize,
-			models.DerivativeCacheStatusReady, targetPath, nil,
-			intPtr(localSourceBytes), intPtr(0)); err != nil {
-			return nil, err
-		}
-		outcomes[maxSize] = "cached"
-		// 首页缩略图只认 240:detail 预热不得回填 thumbnail_path。
-		if maxSize == repo.HomePreheatSize {
-			rel, relErr := filepath.Rel(mediaRoot, targetPath)
-			if relErr != nil {
-				return nil, fmt.Errorf("计算相对路径失败: %w", relErr)
-			}
-			posix := filepath.ToSlash(rel)
-			memory.ThumbnailPath = &posix
-			memoryThumbnailChanged = true
-		}
-	}
-
-	if len(outcomes) == len(sizes) {
-		file.ThumbnailState = models.RemoteThumbnailStateReady
-		file.ThumbnailFailureKind = nil
-		if err := persistMemoryFile(ctx, tx, file); err != nil {
-			return nil, err
-		}
-		if memoryThumbnailChanged {
-			if err := persistMemoryThumbnailPath(ctx, tx, memory); err != nil {
-				return nil, err
-			}
-		}
-		if err := tx.Commit(ctx); err != nil {
-			return nil, fmt.Errorf("提交对账事务失败: %w", err)
-		}
-		committed = true
-		return &PreheatCandidateResult{Outcomes: outcomes}, nil
-	}
-
-	downloadedRemoteSource := ""
-	if sourcePath == nil {
+	if len(missingSizes) > 0 && sourcePath == nil {
+		sink := map[string]string{}
 		if clientProvider == nil {
 			return nil, errors.New("远端客户端不可用")
 		}
-		remoteClient, clientErr := clientProvider()
-		if clientErr != nil {
-			return nil, clientErr
+		client, downloadErr := clientProvider()
+		if downloadErr == nil {
+			sourcePath, result.SourceBytesDownloaded, downloadErr = downloadRemoteSource(
+				ctx, client, *file.RemoteID, mediaRoot, memory, file, settings, sink, ctx)
 		}
-		remoteFailureSink := map[string]string{}
-		downloadedPath, downloadedBytes, downloadErr := downloadRemoteSource(
-			ctx, remoteClient, *file.RemoteID, mediaRoot, memory, file, settings,
-			remoteFailureSink, cancelCtx)
-		sourceBytesDownloaded = downloadedBytes
+		if sourcePath != nil {
+			path := *sourcePath
+			RegisterTemporaryPath(path)
+			defer func() {
+				_ = os.Remove(path)
+				UnregisterTemporaryPath(path)
+			}()
+		}
 		if downloadErr != nil {
-			return nil, downloadErr
+			result.FailureKind = preheatFailureKind(downloadErr)
+		} else if sourcePath == nil {
+			result.FailureKind = failureSinkKind(sink)
 		}
-		failureKind = remoteFailureSink["kind"]
-		if downloadedPath == nil {
-			// 临时目录容量不足是环境问题,不是文件本身不可用:记 skipped
-			// 并保留原状态,避免 retryable 冷却把全部候选挡在下一轮之外。
-			if failureKind == string(models.DerivativeFailureDiskQuota) {
-				return &PreheatCandidateResult{
-					Outcomes:              allSkippedOutcomes(sizes),
-					SourceBytesDownloaded: sourceBytesDownloaded,
-					FailureKind:           failureKind,
-				}, nil
-			}
-			file.ThumbnailState = repo.ClassifyThumbnailFailureState(strPtrOrNil(failureKind))
-			if failureKind != "" {
-				file.ThumbnailFailureKind = &failureKind
-			} else {
-				file.ThumbnailFailureKind = ptrString("unknown")
-			}
-			if err := persistMemoryFile(ctx, tx, file); err != nil {
-				return nil, err
-			}
-			if err := tx.Commit(ctx); err != nil {
-				return nil, fmt.Errorf("提交下载失败状态失败: %w", err)
-			}
-			committed = true
-			resultKind := failureKind
-			if resultKind == "" {
-				resultKind = "unknown"
-			}
-			return &PreheatCandidateResult{
-				Outcomes:              allFailedOutcomes(sizes),
-				SourceBytesDownloaded: sourceBytesDownloaded,
-				FailureKind:           resultKind,
-			}, nil
+		if result.FailureKind == string(models.DerivativeFailureDiskQuota) {
+			result.Outcomes = allSkippedOutcomes(sizes)
+			return result, nil
 		}
-		downloadedRemoteSource = *downloadedPath
-		// 远程源下载后,派生必须使用本地临时文件(Python 版把下载路径
-		// 重新赋给 source_path)。遗漏此步会导致后续 *sourcePath 空指针
-		// panic,预热任务连同进程一起中断。
-		sourcePath = downloadedPath
-		RegisterTemporaryPath(absPath(downloadedRemoteSource))
+	}
+
+	if ctx.Err() != nil {
+		return nil, &TaskCancelled{}
+	}
+	var staged map[int]*string
+	var stagingDir string
+	if len(missingSizes) > 0 && sourcePath != nil {
+		tmp := filepath.Join(mediaRoot, "tmp")
+		if err := os.MkdirAll(tmp, 0o755); err != nil {
+			return nil, fmt.Errorf("创建预热临时目录失败: %w", err)
+		}
+		stagingDir, err = os.MkdirTemp(tmp, preheatStagingPrefix)
+		if err != nil {
+			return nil, fmt.Errorf("创建预热派生工作目录失败: %w", err)
+		}
+		RegisterTemporaryPath(stagingDir)
 		defer func() {
-			_ = os.Remove(downloadedRemoteSource)
-			UnregisterTemporaryPath(absPath(downloadedRemoteSource))
+			_ = os.RemoveAll(stagingDir)
+			UnregisterTemporaryPath(stagingDir)
 		}()
+
+		sink := map[string]string{}
+		startedAt := time.Now()
+		// 临时产物有独立路径，不与直接写正式缓存的前台请求合并。
+		staged = derivatives.RunLocalDerivatives(ctx, *sourcePath, stagingDir, memory, missingSizes, intPtr(60), sink)
+		result.DerivativeDurationMS = int(time.Since(startedAt).Milliseconds())
+		result.FailureKind = failureSinkKind(sink)
+		if result.FailureKind == string(models.DerivativeFailureQueueRejected) && ctx.Err() == nil {
+			derivatives.Governor.Metrics.RecordFailed(TaskTypeDerivative)
+		}
+	}
+	if ctx.Err() != nil {
+		return nil, &TaskCancelled{}
 	}
 
-	var missingSizes []int
-	for _, maxSize := range sizes {
-		if _, done := outcomes[maxSize]; done {
-			continue
-		}
-		targetPath := DerivativeCachePath(mediaRoot, memory.ID, maxSize, settings.MediaDerivativeVersion)
-		if fileExists(targetPath) {
-			if err := setDerivativeCacheState(ctx, tx, settings, memoryFileID, maxSize,
-				models.DerivativeCacheStatusReady, targetPath, nil,
-				intPtr(localSourceBytes), intPtr(0)); err != nil {
-				return nil, err
-			}
-			outcomes[maxSize] = "cached"
-			continue
-		}
-		missingSizes = append(missingSizes, maxSize)
-	}
-
-	// 批量派生:缺失尺寸共用一次 DERIVATIVE 槽位,照片单次解码、
-	// WebP/视频单次 ffmpeg 多输出;单尺寸缺失场景仍走原单尺寸路径。
-	generatedPaths := make(map[int]*string, len(missingSizes))
-	sink := map[string]string{}
-	durationMS := 0
-	if len(missingSizes) > 0 {
-		if cancelCtx != nil && cancelCtx.Err() != nil {
-			// 取消:不触碰派生执行体;per-size 循环按 sink 种类记失败
-			//(对齐 Python 取消分支的 failure_sink 语义)。
-			sink = map[string]string{"kind": string(models.DerivativeFailureCancelled)}
-			for _, maxSize := range missingSizes {
-				generatedPaths[maxSize] = nil
-			}
-		} else {
-			sink = map[string]string{}
-			startedAt := time.Now()
-			if len(missingSizes) == 1 {
-				generated, deriveErr := derivatives.RunLocalDerivative(
-					ctx, *sourcePath, mediaRoot, memory, missingSizes[0], intPtr(60), sink)
-				if deriveErr != nil {
-					var rejected *TaskRejected
-					var cancelled *TaskCancelled
-					switch {
-					case errors.As(deriveErr, &cancelled):
-						derivatives.Governor.Metrics.RecordCancelled(TaskTypeDerivative)
-					case errors.As(deriveErr, &rejected):
-						derivatives.Governor.Metrics.RecordFailed(TaskTypeDerivative)
-						setFailureKind(sink, models.DerivativeFailureQueueRejected)
-						generatedPaths[missingSizes[0]] = nil
-					default:
-						// TaskCancelled 与未知错误上抛,由 processCandidate 分类。
-						return nil, deriveErr
-					}
-				} else {
-					generatedPaths[missingSizes[0]] = generated
-				}
-			} else {
-				generatedPaths = derivatives.RunLocalDerivatives(
-					ctx, *sourcePath, mediaRoot, memory, missingSizes, intPtr(60), sink)
-				// Go 批量路径不区分取消:取消时对齐 Python 上抛语义。
-				if cancelCtx.Err() != nil {
-					return nil, &TaskCancelled{}
-				}
-				if sink["kind"] == string(models.DerivativeFailureQueueRejected) {
-					derivatives.Governor.Metrics.RecordFailed(TaskTypeDerivative)
-				}
-			}
-			durationMS = int(time.Since(startedAt).Milliseconds())
-		}
-		derivativeDurationMS += durationMS
-	}
-
-	for _, maxSize := range missingSizes {
-		generatedPath := generatedPaths[maxSize]
-		if generatedPath == nil || *generatedPath == "" {
-			failureKind = failureSinkKind(sink)
-			if err := setDerivativeCacheState(ctx, tx, settings, memoryFileID, maxSize,
-				models.DerivativeCacheStatusFailed, "", strPtrOrNil(failureKind),
-				intPtr(localSourceBytes), intPtr(durationMS)); err != nil {
-				return nil, err
-			}
-			outcomes[maxSize] = "failed"
-			continue
-		}
-		outputPath := *generatedPath
-		if !filepath.IsAbs(outputPath) {
-			outputPath = filepath.Join(mediaRoot, outputPath)
-		}
-		if err := setDerivativeCacheState(ctx, tx, settings, memoryFileID, maxSize,
-			models.DerivativeCacheStatusReady, outputPath, nil,
-			intPtr(localSourceBytes), intPtr(durationMS)); err != nil {
-			return nil, err
-		}
-		outcomes[maxSize] = "generated"
-		if maxSize == repo.HomePreheatSize {
-			memory.ThumbnailPath = generatedPath
-			memoryThumbnailChanged = true
-		}
-	}
-
-	anySuccess := anyOutcome(outcomes, "generated") || anyOutcome(outcomes, "cached")
-	if anySuccess {
-		file.ThumbnailState = models.RemoteThumbnailStateReady
-		file.ThumbnailFailureKind = nil
-	} else {
-		file.ThumbnailState = repo.ClassifyThumbnailFailureState(strPtrOrNil(failureKind))
-		if failureKind != "" {
-			file.ThumbnailFailureKind = &failureKind
-		} else {
-			file.ThumbnailFailureKind = ptrString("unknown")
-		}
-	}
-	if err := persistMemoryFile(ctx, tx, file); err != nil {
+	if err := publishPreheatResult(ctx, pool, settings, memory, file, sizes, mediaRoot, stagingDir, staged, sourceBytes, result); err != nil {
 		return nil, err
 	}
-	if memoryThumbnailChanged {
-		if err := persistMemoryThumbnailPath(ctx, tx, memory); err != nil {
-			return nil, err
+	if !allOutcomesFailed(result.Outcomes) {
+		result.FailureKind = ""
+	}
+	return result, nil
+}
+
+const preheatStagingPrefix = "preheat-derivatives-"
+
+func publishPreheatResult(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	settings *config.Settings,
+	memory *models.Memory,
+	file *models.MemoryFile,
+	sizes []int,
+	mediaRoot, stagingDir string,
+	staged map[int]*string,
+	sourceBytes int,
+	result *PreheatCandidateResult,
+) error {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("开启预热提交事务失败: %w", err)
+	}
+	defer tx.Rollback(context.Background())
+
+	// 锁定已校验的源和回忆，确保检查与发布之间不会切换到另一版本。
+	var locked int
+	err = tx.QueryRow(ctx, `SELECT 1 FROM memory_files f JOIN memories m ON m.id = f.memory_id
+		WHERE f.id = $1 AND m.id = $2 AND m.kind = $3 AND m.status = 'published'
+		  AND f.source = $4 AND f.source_path = $5 AND f.remote_path = $6
+		  AND f.remote_id IS NOT DISTINCT FROM $7 AND f.remote_md5 IS NOT DISTINCT FROM $8
+		  AND f.size_bytes IS NOT DISTINCT FROM $9 AND f.modified_at IS NOT DISTINCT FROM $10
+		  AND f.remote_state = 'ready'
+		FOR NO KEY UPDATE OF f, m`,
+		file.ID, memory.ID, memory.Kind, file.Source, file.SourcePath, file.RemotePath,
+		file.RemoteID, file.RemoteMD5, file.SizeBytes, file.ModifiedAt).Scan(&locked)
+	if errors.Is(err, pgx.ErrNoRows) {
+		result.Outcomes = allSkippedOutcomes(sizes)
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("复核预热源文件失败: %w", err)
+	}
+
+	var thumbnailPath *string
+	for _, size := range sizes {
+		target := DerivativeCachePath(mediaRoot, memory.ID, size, settings.MediaDerivativeVersion)
+		outcome, duration := "cached", 0
+		if !fileExists(target) {
+			outcome, duration = "failed", result.DerivativeDurationMS
+			if generated := staged[size]; generated != nil {
+				if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+					return fmt.Errorf("创建派生缓存目录失败: %w", err)
+				}
+				// 原子发布且不覆盖抢先完成的前台派生。
+				linkErr := os.Link(filepath.Join(stagingDir, *generated), target)
+				switch {
+				case linkErr == nil:
+					outcome = "generated"
+				case errors.Is(linkErr, os.ErrExist) && fileExists(target):
+					outcome, duration = "cached", 0
+				default:
+					return fmt.Errorf("发布预热派生图失败: %w", linkErr)
+				}
+			}
+		}
+
+		result.Outcomes[size] = outcome
+		if outcome == "failed" {
+			failure := strPtrOrNil(result.FailureKind)
+			if err := setDerivativeCacheState(ctx, tx, settings, file.ID, size,
+				models.DerivativeCacheStatusFailed, "", failure, &sourceBytes, &duration); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := setDerivativeCacheState(ctx, tx, settings, file.ID, size,
+			models.DerivativeCacheStatusReady, target, nil, &sourceBytes, &duration); err != nil {
+			return err
+		}
+		if size == repo.HomePreheatSize {
+			relative, err := filepath.Rel(mediaRoot, target)
+			if err != nil {
+				return fmt.Errorf("计算缩略图路径失败: %w", err)
+			}
+			thumbnailPath = ptrString(filepath.ToSlash(relative))
 		}
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("提交候选事务失败: %w", err)
-	}
-	committed = true
 
-	resultKind := ""
-	if allOutcomesFailed(outcomes) {
-		resultKind = failureKind
+	state := models.RemoteThumbnailStateReady
+	var failure *string
+	if allOutcomesFailed(result.Outcomes) {
+		failure = strPtrOrNil(result.FailureKind)
+		state = repo.ClassifyThumbnailFailureState(failure)
 	}
-	return &PreheatCandidateResult{
-		Outcomes:              outcomes,
-		SourceBytesDownloaded: sourceBytesDownloaded,
-		DerivativeDurationMS:  derivativeDurationMS,
-		FailureKind:           resultKind,
-	}, nil
+	// 只写预热负责的状态。失败时保留前台请求在处理期间更新的缩略图状态。
+	if _, err := tx.Exec(ctx, `UPDATE memory_files
+		SET thumbnail_state = $2, thumbnail_failure_kind = $3, updated_at = now()
+		WHERE id = $1 AND ($3::text IS NULL OR
+		  (thumbnail_state = $4 AND thumbnail_failure_kind IS NOT DISTINCT FROM $5))`,
+		file.ID, state, failure, file.ThumbnailState, file.ThumbnailFailureKind); err != nil {
+		return fmt.Errorf("更新预热文件状态失败: %w", err)
+	}
+	if thumbnailPath != nil {
+		memory.ThumbnailPath = thumbnailPath
+		if err := persistMemoryThumbnailPath(ctx, tx, memory); err != nil {
+			return err
+		}
+	}
+	// 提交中断后留在正式路径的结果由下一次预热对账。
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("提交候选事务失败: %w", err)
+	}
+	return nil
+}
+
+func preheatFailureKind(err error) string {
+	kind := classifyRemoteError(err)
+	if kind == models.DerivativeFailureUnknown {
+		kind = ClassifyDerivativeException(err)
+	}
+	return string(kind)
 }
 
 // failureSinkKind 读取失败种类(空回退 unknown,对齐 sink.get("kind", "unknown"))。
@@ -1630,35 +1556,6 @@ func persistMemoryThumbnailPath(ctx context.Context, q dbtx, memory *models.Memo
 	return nil
 }
 
-// markPreheatFailure 对齐 _mark_failure:失败状态不中断整批任务。
-func markPreheatFailure(pool *pgxpool.Pool, memoryFileID uuid.UUID, failureKind string) {
-	state := repo.ClassifyThumbnailFailureState(&failureKind)
-	if _, err := pool.Exec(context.Background(),
-		`UPDATE memory_files SET thumbnail_state = $2, thumbnail_failure_kind = $3,
-		 updated_at = now() WHERE id = $1`,
-		memoryFileID, state, failureKind,
-	); err != nil {
-		slog.Debug("preheat failure state persistence failed", "error", err)
-	}
-}
-
-// markUnexpectedCacheFailure 对齐 _mark_unexpected_cache_failure。
-func markUnexpectedCacheFailure(pool *pgxpool.Pool, settings *config.Settings, memoryFileID uuid.UUID, sizes []int, failureKind string) {
-	ctx := context.Background()
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		return
-	}
-	for _, maxSize := range sizes {
-		if err := setDerivativeCacheState(ctx, tx, settings, memoryFileID, maxSize,
-			models.DerivativeCacheStatusFailed, "", &failureKind, nil, nil); err != nil {
-			_ = tx.Rollback(ctx)
-			return
-		}
-	}
-	_ = tx.Commit(ctx)
-}
-
 // processCandidate 对齐 _process_candidate:PREHEAT 槽位内处理候选,
 // remote_auth 自愈重试一次,指标与失败状态按结果分类落盘。
 func processCandidate(
@@ -1678,7 +1575,7 @@ func processCandidate(
 		}
 		defer release()
 		return processPairSizes(cancelCtx, pool, settings, derivatives,
-			memoryID, memoryFileID, sizes, cancelCtx, holder.provider(settings))
+			memoryID, memoryFileID, sizes, holder.provider(settings))
 	}
 
 	result, err := attempt()
@@ -1696,7 +1593,7 @@ func processCandidate(
 		var cancelled *TaskCancelled
 		var rejected *TaskRejected
 		switch {
-		case errors.As(err, &cancelled):
+		case errors.As(err, &cancelled), errors.Is(err, context.Canceled):
 			governor.Metrics.RecordCancelled(TaskTypePreheat)
 			return &PreheatCandidateResult{
 				Outcomes:    allCancelledOutcomes(sizes),
@@ -1710,19 +1607,10 @@ func processCandidate(
 		default:
 			slog.Error("thumbnail preheat candidate failed",
 				"memory_id", memoryID, "file_id", memoryFileID, "error", err)
-			// 先按远端错误分类(凭证/限流/不存在等),再回落到 ffmpeg
-			// 等派生错误分类,避免凭证或 ID 问题只落成 unknown。
-			kind := classifyRemoteError(err)
-			if kind == models.DerivativeFailureUnknown {
-				kind = ClassifyDerivativeException(err)
-			}
-			failureKind := string(kind)
 			governor.Metrics.RecordFailed(TaskTypePreheat)
-			markPreheatFailure(pool, memoryFileID, failureKind)
-			markUnexpectedCacheFailure(pool, settings, memoryFileID, sizes, failureKind)
 			return &PreheatCandidateResult{
 				Outcomes:    allFailedOutcomes(sizes),
-				FailureKind: failureKind,
+				FailureKind: preheatFailureKind(err),
 			}
 		}
 	}
@@ -1730,11 +1618,6 @@ func processCandidate(
 	switch {
 	case allOutcomesFailed(result.Outcomes):
 		governor.Metrics.RecordFailed(TaskTypePreheat)
-		kind := result.FailureKind
-		if kind == "" {
-			kind = "unknown"
-		}
-		markPreheatFailure(pool, memoryFileID, kind)
 	case anyOutcome(result.Outcomes, "cancelled"):
 		governor.Metrics.RecordCancelled(TaskTypePreheat)
 	default:

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/google/uuid"
@@ -36,6 +37,8 @@ func TestThumbnailPreheatRunnerCompletesRemoteCandidate(t *testing.T) {
 		t.Fatalf("读取测试图失败: %v", err)
 	}
 
+	memoryID, fileID := uuid.New(), uuid.New()
+	var replaceDuringDownload atomic.Bool
 	var server *httptest.Server
 	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -47,6 +50,16 @@ func TestThumbnailPreheatRunnerCompletesRemoteCandidate(t *testing.T) {
 					`"md5":"abc","category":3,"dlink":%q}]}`,
 				len(sourceBytes), server.URL+"/download/source.jpg")
 		case r.URL.Path == "/download/source.jpg":
+			if acquired := pool.Stat().AcquiredConns(); acquired != 0 {
+				t.Errorf("网盘下载期间持有 %d 个数据库连接", acquired)
+			}
+			if replaceDuringDownload.Load() {
+				if _, err := pool.Exec(r.Context(), `UPDATE memory_files SET remote_md5 = 'replaced' WHERE id = $1`, fileID); err != nil {
+					t.Errorf("更新测试源版本失败: %v", err)
+					http.Error(w, "update failed", http.StatusInternalServerError)
+					return
+				}
+			}
 			w.Header().Set("Content-Type", "image/jpeg")
 			w.Header().Set("Content-Length", strconv.Itoa(len(sourceBytes)))
 			_, _ = w.Write(sourceBytes)
@@ -84,8 +97,6 @@ func TestThumbnailPreheatRunnerCompletesRemoteCandidate(t *testing.T) {
 		Registry:    registry,
 	}
 
-	memoryID := uuid.New()
-	fileID := uuid.New()
 	if _, err := pool.Exec(ctx,
 		`INSERT INTO memories (id, title, kind, status, captured_at)
 		 VALUES ($1, $2, $3, $4, now())`,
@@ -154,15 +165,34 @@ func TestThumbnailPreheatRunnerCompletesRemoteCandidate(t *testing.T) {
 		t.Fatal("240 预热后应回填 memory.thumbnail_path")
 	}
 
-	// 下载的临时源文件必须清理。
+	// 下载期间换源，旧任务的 480px 图及状态都不能发布。
+	replaceDuringDownload.Store(true)
+	job, started = registry.Start([]int{480}, nil, 0,
+		settings.PreheatConcurrencyLimit, settings.PreheatQueueLimit, false)
+	if !started {
+		t.Fatal("第二次预热任务应能启动")
+	}
+	runner.Run(job.ID)
+	snapshot = registry.Snapshot(job.ID)
+	if snapshot == nil || snapshot.Skipped != 1 || snapshot.Generated != 0 {
+		t.Fatalf("源版本变化后应跳过旧产物: %+v", snapshot)
+	}
+	var cached bool
+	if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM memory_derivative_caches
+		WHERE memory_file_id = $1 AND max_size = 480)`, fileID).Scan(&cached); err != nil {
+		t.Fatalf("读取旧源缓存失败: %v", err)
+	}
+	if cached || fileExists(DerivativeCachePath(mediaRoot, memoryID, 480, settings.MediaDerivativeVersion)) {
+		t.Fatal("旧源派生产物不应落库或进入正式缓存")
+	}
+
+	// 成功和换源跳过后，临时源及派生产物都必须清理。
 	entries, err := os.ReadDir(filepath.Join(mediaRoot, "tmp"))
 	if err != nil {
 		t.Fatalf("读取临时目录失败: %v", err)
 	}
-	for _, entry := range entries {
-		if strings.HasSuffix(entry.Name(), ".source.tmp") {
-			t.Fatalf("临时源文件未清理: %s", entry.Name())
-		}
+	if len(entries) != 0 {
+		t.Fatalf("临时目录仍有 %d 个条目", len(entries))
 	}
 }
 

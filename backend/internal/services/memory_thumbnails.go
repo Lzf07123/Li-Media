@@ -203,6 +203,7 @@ func isOSError(err error) bool {
 
 // runFFmpegMultiSize 单次 ffmpeg 解码输出多尺寸;单尺寸产物缺失只影响该尺寸。
 func runFFmpegMultiSize(
+	ctx context.Context,
 	sourcePath string,
 	maxSizes []int,
 	outputs map[int]string,
@@ -241,7 +242,7 @@ func runFFmpegMultiSize(
 		command = append(command, temporaries[orderedSizes[i]])
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, command[0], command[1:]...)
 	var stderr bytes.Buffer
@@ -253,7 +254,7 @@ func runFFmpegMultiSize(
 			exitErr.Stderr = stderr.Bytes()
 		}
 		for _, maxSize := range orderedSizes {
-			cleanupOutput(outputs[maxSize], temporaries[maxSize])
+			_ = os.Remove(temporaries[maxSize])
 			results[maxSize] = nil
 		}
 		if failureSink != nil {
@@ -273,14 +274,14 @@ func runFFmpegMultiSize(
 				results[maxSize] = &result
 				continue
 			}
-			cleanupOutput(outputs[maxSize], temporary)
+			_ = os.Remove(temporary)
 			results[maxSize] = nil
 			if failureSink != nil {
 				setFailureKind(failureSink, ClassifyDerivativeException(renameErr))
 			}
 			continue
 		}
-		cleanupOutput(outputs[maxSize], temporary)
+		_ = os.Remove(temporary)
 		results[maxSize] = nil
 	}
 	return results
@@ -290,11 +291,6 @@ func setFailureKind(sink map[string]string, kind models.DerivativeFailureKind) {
 	if _, exists := sink["kind"]; !exists {
 		sink["kind"] = string(kind)
 	}
-}
-
-func cleanupOutput(outputPath, temporaryPath string) {
-	_ = os.Remove(temporaryPath)
-	_ = os.Remove(outputPath)
 }
 
 // recordChildPeakRSS 记录子进程峰值内存(RUSAGE_CHILDREN)。
@@ -309,6 +305,7 @@ func recordChildPeakRSS() {
 // CreateMemoryDerivatives 一次 ffmpeg 生成多尺寸,返回 {max_size: 相对路径|nil}。
 // 解码级失败使全部尺寸失败;单尺寸保存失败只影响该尺寸。
 func CreateMemoryDerivatives(
+	ctx context.Context,
 	sourcePath, mediaRoot string,
 	kind models.MemoryKind,
 	memoryID uuid.UUID,
@@ -345,7 +342,7 @@ func CreateMemoryDerivatives(
 			startSeconds = 0
 		}
 	}
-	sizeResults := runFFmpegMultiSize(sourcePath, sizes, outputs, temporaries,
+	sizeResults := runFFmpegMultiSize(ctx, sourcePath, sizes, outputs, temporaries,
 		startSeconds, settings.ThumbnailQuality, failureSink)
 
 	result := make(map[int]*string, len(sizes))
@@ -371,7 +368,7 @@ func CreateMemoryDerivative(
 	failureSink map[string]string,
 	settings *config.Settings,
 ) *string {
-	results := CreateMemoryDerivatives(sourcePath, mediaRoot, kind, memoryID, []int{maxSize}, failureSink, settings)
+	results := CreateMemoryDerivatives(context.Background(), sourcePath, mediaRoot, kind, memoryID, []int{maxSize}, failureSink, settings)
 	return results[maxSize]
 }
 

@@ -1,9 +1,10 @@
 package services
 
 import (
+	"context"
+	"io/fs"
 	"os"
 	"os/exec"
-	"io/fs"
 	"path/filepath"
 	"syscall"
 	"testing"
@@ -27,11 +28,11 @@ func genTestImage(t *testing.T, path string) {
 
 func testSettings() *config.Settings {
 	return &config.Settings{
-		MediaRoot:               "./data/media",
-		MediaDerivativeVersion:  "20260906-ratio-v1",
-		ThumbnailQuality:        82,
-		ThumbnailMaxSize:        1280,
-		VideoFrameOffsetSeconds: 0,
+		MediaRoot:                          "./data/media",
+		MediaDerivativeVersion:             "20260906-ratio-v1",
+		ThumbnailQuality:                   82,
+		ThumbnailMaxSize:                   1280,
+		VideoFrameOffsetSeconds:            0,
 		RemoteThumbnailSourceMaxBytes:      16 * 1024 * 1024,
 		RemoteThumbnailVideoSourceMaxBytes: 64 * 1024 * 1024,
 		RemoteThumbnailDiskQuotaBytes:      4 * 1024 * 1024 * 1024,
@@ -48,7 +49,7 @@ func TestCreateMemoryDerivativesPhoto(t *testing.T) {
 
 	sink := map[string]string{}
 	memoryID := uuid.MustParse("00000000-0000-4000-8000-0000000000aa")
-	results := CreateMemoryDerivatives(source, mediaRoot, "photo", memoryID,
+	results := CreateMemoryDerivatives(context.Background(), source, mediaRoot, "photo", memoryID,
 		[]int{240, 480, 768}, sink, settings)
 
 	for _, size := range []int{240, 480, 768} {

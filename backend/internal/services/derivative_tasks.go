@@ -30,9 +30,9 @@ func DerivativePriority(maxSize int) int {
 
 // DerivativeTasks 有界派生执行器(依赖注入 governor 与 in-flight 注册表)。
 type DerivativeTasks struct {
-	Settings  *config.Settings
-	Governor  *TaskGovernor
-	InFlight  *InFlightRegistry
+	Settings *config.Settings
+	Governor *TaskGovernor
+	InFlight *InFlightRegistry
 }
 
 // RunLocalDerivative 单尺寸本地派生:槽位内执行,同键请求合并等待。
@@ -89,7 +89,7 @@ func (d *DerivativeTasks) RunLocalDerivatives(
 	}
 	defer release()
 
-	generated := CreateMemoryDerivatives(sourcePath, mediaRoot, memory.Kind, memory.ID, sizes, failureSink, d.Settings)
+	generated := CreateMemoryDerivatives(ctx, sourcePath, mediaRoot, memory.Kind, memory.ID, sizes, failureSink, d.Settings)
 	return generated
 }
 
