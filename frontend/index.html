@@ -27,9 +27,30 @@
       }
     </style>
     <script>
-      if (window.location.pathname === "/") {
+      (() => {
+        if (location.pathname !== "/") return;
         document.documentElement.classList.add("boot-home");
-      }
+
+        // 无筛选的首页让列表请求与 WASM 启动并行。Rust 只接管 URL 完全匹配的一次请求。
+        if (location.search) return;
+        const seed = globalThis.crypto?.randomUUID?.() ??
+          `${Date.now()}-${Math.floor(Math.random() * 1e9)}`;
+        const configuredBase = window.__LIMEDIA_API_BASE_URL__;
+        const base = typeof configuredBase === "string" && configuredBase ? configuredBase : "/api/v1";
+        const url = `${base}/memories?page=1&page_size=18&sort=random&seed=${seed}`;
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 60000);
+        const result = fetch(url, {
+          credentials: "include",
+          mode: "same-origin",
+          headers: { Accept: "application/json" },
+          signal: controller.signal,
+        })
+          .then(response => response.ok ? response.json() : null)
+          .catch(() => null)
+          .finally(() => clearTimeout(timeout));
+        window.__LIMEDIA_INITIAL_HOME__ = { seed, url, result };
+      })();
     </script>
     <!-- 查看器模块 chunk:React 版为懒加载分包;WASM 单包无法分包,
          保留同名资源请求以维持「首页渲染即预取查看器 chunk」的契约。 -->

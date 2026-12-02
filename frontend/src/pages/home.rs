@@ -338,7 +338,7 @@ pub fn HomePage() -> impl IntoView {
         });
     }
 
-    let seed = RwSignal::new(create_random_seed());
+    let seed = RwSignal::new(api::initial_home_seed().unwrap_or_else(create_random_seed));
     let seed_kind_mirror = RwSignal::new(active_kind.get_untracked());
     Effect::new(move || {
         let kind = active_kind.get();

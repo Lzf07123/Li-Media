@@ -8,6 +8,7 @@ use wasm_bindgen::{closure::Closure, JsCast, JsValue};
 use types::*;
 
 const DEFAULT_REQUEST_TIMEOUT_MS: i32 = 60_000;
+const INITIAL_HOME_REQUEST: &str = "__LIMEDIA_INITIAL_HOME__";
 
 pub fn api_base_url() -> String {
     // 对齐 import.meta.env.VITE_API_BASE_URL ?? "/api/v1"。
@@ -239,6 +240,10 @@ pub async fn request<T: DeserializeOwned>(path: &str, method: &str, body: Option
         status: 204,
         message: "响应为空".to_string(),
     })?;
+    decode_value(value)
+}
+
+fn decode_value<T: DeserializeOwned>(value: JsValue) -> Result<T, ApiError> {
     serde_wasm_bindgen::from_value(value).map_err(|e| ApiError {
         status: 0,
         message: format!("响应结构异常: {}", e),
@@ -254,6 +259,25 @@ pub async fn post<T: DeserializeOwned>(path: &str, body: String) -> Result<T, Ap
 }
 
 // ---- 具名 API 函数(对齐 api.ts 导出;按需扩展) ----
+
+pub fn initial_home_seed() -> Option<String> {
+    let window = web_sys::window()?;
+    let startup = js_sys::Reflect::get(&window, &INITIAL_HOME_REQUEST.into()).ok()?;
+    js_sys::Reflect::get(&startup, &"seed".into()).ok()?.as_string()
+}
+
+fn take_initial_home_request(path: &str) -> Option<js_sys::Promise> {
+    let window = web_sys::window()?;
+    let key = INITIAL_HOME_REQUEST.into();
+    let startup = js_sys::Reflect::get(&window, &key).ok()?;
+    let url = js_sys::Reflect::get(&startup, &"url".into()).ok()?.as_string()?;
+    if url != format!("{}{}", api_base_url(), path) {
+        return None;
+    }
+    let promise = js_sys::Reflect::get(&startup, &"result".into()).ok()?.dyn_into().ok()?;
+    js_sys::Reflect::set(&window, &key, &JsValue::UNDEFINED).ok()?;
+    Some(promise)
+}
 
 pub async fn get_memories(
     kind: Option<&str>,
@@ -277,6 +301,14 @@ pub async fn get_memories(
     }
     if let Some(seed) = seed {
         path.push_str(&format!("&seed={}", seed));
+    }
+    if let Some(promise) = take_initial_home_request(&path) {
+        let value = wasm_bindgen_futures::JsFuture::from(promise)
+            .await
+            .ok()
+            .filter(|value| !value.is_null())
+            .ok_or_else(|| ApiError { status: 0, message: "网络请求失败".to_string() })?;
+        return decode_value(value);
     }
     get(&path).await
 }
